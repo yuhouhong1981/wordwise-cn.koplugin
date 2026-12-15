@@ -21,6 +21,11 @@ local logger = require("logger")
 
 local LOOKUP_SQL = "SELECT short_def, difficulty, rank FROM entries WHERE word = ?1 LIMIT 1;"
 local LOOKUP_SQL_NORANK = "SELECT short_def, difficulty, 0 AS rank FROM entries WHERE word = ?1 LIMIT 1;"
+-- v2.7.19: optional form->base table (merged from WordGloss's inflection map).
+-- Lets us resolve inflections the suffix rules don't cover (e.g. happier->happy,
+-- was->be). Resolving to the BASE keeps entry.key = base, so all lemma-keyed
+-- features (known/forced/corrections/AI verdict cache) stay consistent.
+local FORM_SQL = "SELECT base FROM form WHERE form = ?1 LIMIT 1;"
 
 local WordWiseDB = {}
 WordWiseDB.__index = WordWiseDB
@@ -175,7 +180,32 @@ function WordWiseDB.open(path)
         return nil
     end
     self.stmt = stmt
+    -- Prepare the form->base lookup if this DB carries that table. Absence is
+    -- normal (older/custom DBs), so a failure here is not fatal.
+    self.form_stmt = nil
+    pcall(function()
+        local fs = conn:prepare(FORM_SQL)
+        if fs then self.form_stmt = fs end
+    end)
     return self
+end
+
+-- v2.7.19: resolve an inflected surface to its base via the form table.
+-- Returns the base string or nil. Does NOT touch entry.key semantics — the
+-- caller feeds the base back into _query, which reports key = base.
+function WordWiseDB:_formBase(key)
+    if not self.form_stmt then return nil end
+    local base = nil
+    local ok = pcall(function()
+        local fs = self.form_stmt
+        fs:reset():clearbind()
+        fs:bind(key)
+        local row = fs:step()
+        if row and row[1] and row[1] ~= "" then base = tostring(row[1]) end
+        fs:clearbind():reset()
+    end)
+    if not ok then return nil end
+    return base
 end
 
 -- One raw lookup of an exact key. Returns {gloss, difficulty, rank} or nil.
@@ -216,10 +246,21 @@ function WordWiseDB:lookup(word)
     if cached ~= nil then
         return cached or nil
     end
+    -- v2.7.19: if the DB carries a form->base map, try it first. This covers
+    -- inflections the suffix rules can't derive (happier->happy, was->be,
+    -- titmice->titmouse). It resolves to the BASE, so entry.key stays the
+    -- lemma and all lemma-keyed features remain consistent. The suffix rules
+    -- below still run as a fallback for forms the map doesn't list.
     local result = nil
-    for _, cand in ipairs(candidates(key)) do
-        result = self:_query(cand)
-        if result then break end
+    local base = self:_formBase(key)
+    if base and base ~= key then
+        result = self:_query(base)
+    end
+    if not result then
+        for _, cand in ipairs(candidates(key)) do
+            result = self:_query(cand)
+            if result then break end
+        end
     end
     -- v2.2.0: apply on-device corrections at the surface level, AFTER the raw
     -- lookup, in priority order:
@@ -248,6 +289,10 @@ function WordWiseDB:lookup(word)
                 difficulty = result.difficulty,
                 rank = result.rank,
                 key = result.key,   -- lemma kept, so "known word" hiding still works
+                -- v2.7.4: flag reader-made corrections so main.lua can prefix
+                -- them with a pencil (✎). DEF_CORRECTIONS (built-in fixes) and
+                -- AI glosses deliberately carry no flag.
+                user_corrected = true,
             }
         end
     end
@@ -257,8 +302,9 @@ end
 
 function WordWiseDB:close()
     if self.stmt then pcall(function() self.stmt:close() end) end
+    if self.form_stmt then pcall(function() self.form_stmt:close() end) end
     if self.conn then pcall(function() self.conn:close() end) end
-    self.stmt, self.conn = nil, nil
+    self.stmt, self.form_stmt, self.conn = nil, nil, nil
 end
 
 return WordWiseDB

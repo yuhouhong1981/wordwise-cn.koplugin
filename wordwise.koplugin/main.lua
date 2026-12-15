@@ -18,6 +18,7 @@ How it works:
 
 local Blitbuffer = require("ffi/blitbuffer")
 local DataStorage = require("datastorage")
+local LuaSettings = require("luasettings")
 local Dispatcher = require("dispatcher")
 local Event = require("ui/event")
 local Font = require("ui/font")
@@ -37,6 +38,78 @@ local lfs = require("libs/libkoreader-lfs")
 local _ = require("gettext")
 local T = require("ffi/util").template
 
+-- ===== SINGLE SOURCE OF TRUTH FOR THE VERSION NUMBER =====
+-- Every version string shown INSIDE the plugin (the "关于（vX）" menu entry and
+-- the "当前版本：vX" line in the About dialog) is derived from this one value.
+-- WHEN RELEASING A NEW VERSION: update PLUGIN_VERSION here, _meta.lua
+-- (fullname + description) and README.md (version head + changelog). That's it
+-- -- the menu and About text below follow automatically, so they can never
+-- drift out of sync again.
+local PLUGIN_VERSION = "3.2.12"
+
+-- v2.7.14: an AI gloss that merely repeats the local dictionary gloss adds no
+-- context-specific value. Treat it as KEEP: leave the local text alone and do
+-- not attach the ◆ marker.
+-- v2.7.33: add a CONSERVATIVE semantic approximation as a local backstop for
+-- the AI's own KEEP verdict: strip common modifiers/particles and compare
+-- again, so "受到鼓舞" == "鼓舞", "感到高兴" == "高兴". Deliberately do NOT do
+-- arbitrary substring matching -- "苹果" vs "苹果树" must stay distinct so a
+-- real context sense is not silently discarded. CJK is handled with byte-safe
+-- string.sub (Lua 5.1 patterns are byte-based).
+local GLOSS_MODIFIERS = {
+    "受到", "得到", "感到", "觉得", "深深地", "深深地", "非常", "十分",
+    "大大地", "极为", "挺", "被", "使", "令", "让", "叫", "予以",
+    "一种", "那种", "这个", "那个",
+}
+local GLOSS_PARTICLES = { "的", "了", "着", "过" }
+local function sameGloss(a, b)
+    if type(a) ~= "string" or type(b) ~= "string" then return false end
+    local function norm(s)
+        return (s:gsub("%s+", ""):lower())
+    end
+    local na, nb = norm(a), norm(b)
+    if na == nb then return true end
+    local function strip(s)
+        local changed = true
+        while changed do
+            changed = false
+            for _, m in ipairs(GLOSS_MODIFIERS) do
+                if #m <= #s and s:sub(1, #m) == m then
+                    s = s:sub(#m + 1); changed = true
+                end
+                if #m <= #s and s:sub(-#m) == m then
+                    s = s:sub(1, -#m - 1); changed = true
+                end
+            end
+        end
+        for _, p in ipairs(GLOSS_PARTICLES) do
+            if #p <= #s and s:sub(-#p) == p then s = s:sub(1, -#p - 1) end
+        end
+        return s
+    end
+    local sa, sb = strip(na), strip(nb)
+    return sa ~= "" and sb ~= "" and sa == sb
+end
+
+-- v2.8.8: separator is now the SAME diamond "◆" used for the AI gloss marker,
+-- so the AI context sense is bracketed by two diamonds -- "◆<AI sense>◆<local
+-- sense>" -- which marks it clearly and needs no font beyond the one already
+-- required by the ◆ marker. CJK fonts have no mid-size solid dot, so a diamond
+-- is both clearer and more consistent than the old "|"/"●"/"•" separators.
+-- v2.8.7: separator was a small bullet "•" (U+2022).
+-- v2.8.6: separator was a solid black dot "●" (U+25CF).
+-- v2.8.5: when an AI context sense is shown for a word, keep the local
+-- dictionary sense visible alongside it so the reader can still see the word's
+-- other meanings. The displayed text becomes "<AI sense><sep><local sense>";
+-- the leading ◆ marker is added later by paintHints from h.ai_gloss, so the final
+-- gloss reads "◆<AI sense>◆<local sense>".
+local AI_GLOSS_SEP = "◆"
+local function combineAIGloss(ai_text, local_text)
+    if not local_text or local_text == "" then return ai_text end
+    if not ai_text or ai_text == "" then return local_text end
+    return ai_text .. AI_GLOSS_SEP .. local_text
+end
+
 local WordWiseDB = require("wordwise_db")
 local WordWiseKindle = require("wordwise_kindle")
 local WordWiseL10N = require("wordwise_l10n")
@@ -47,6 +120,11 @@ local WordWiseL10N = require("wordwise_l10n")
 -- Optional AI glosses (off by default, self-contained; loads its heavy
 -- dependencies only when a request is actually made).
 local WordWiseAI = require("wordwise_ai")
+-- v3.0.0: 划词翻译接管（WordGloss live 骨架 + 多引擎），按需加载模块本身很轻。
+local WordWiseLive = require("wordwise_live")
+local WordWiseTranslate = require("wordwise_translate")
+-- v3.2.0: 标注同步（多台 Kindle 之间合并个人数据，单文件导出/导入）。
+local WordWiseSync = require("wordwise_sync")
 
 -- The plugin ships a built-in open dictionary (bundled beside this file), but a
 -- user-supplied canonical-schema database dropped into WW_DIR overrides it — so
@@ -54,22 +132,68 @@ local WordWiseAI = require("wordwise_ai")
 -- anything. Resolution order: WW_DIR/wordwise.db, first *.db in WW_DIR, bundled.
 local WW_DIR = DataStorage:getDataDir() .. "/wordwise"
 
+-- v2.7.0: per-word user data (取消/显示注释的词、查词更正) lives in its OWN file
+-- under WW_DIR instead of KOReader's shared settings.reader.lua. Benefit: the
+-- accumulated per-word state is a single portable file — copy WW_DIR to another
+-- device and every marking/correction comes along, without touching unrelated
+-- settings. WW_DIR already holds the user DB, so migrating = copying that dir.
+-- Starts empty on a fresh install (no legacy auto-migration); just re-mark the
+-- few words you need on each device.
+-- Keys here: wordwise_known_words, wordwise_forced_words,
+-- wordwise_corrections, wordwise_corrections_surface.
+local USERDATA_FILE = WW_DIR .. "/wordwise_userdata.lua"
+local userdata = nil  -- lazily opened LuaSettings instance
+
+local function getUserdata()
+    if userdata then return userdata end
+    -- Ensure the data dir exists (it is normally created by getDB, but a fresh
+    -- install may reach user data first).
+    if lfs.attributes(WW_DIR, "mode") ~= "directory" then
+        lfs.mkdir(WW_DIR)
+    end
+    userdata = LuaSettings:open(USERDATA_FILE)
+    return userdata
+end
+
+-- Read/write a per-word user-data key. All four keys now go through these two
+-- helpers so no call site touches G_reader_settings for word-level state.
+local function readUserData(key)
+    return getUserdata():readSetting(key)
+end
+local function writeUserData(key, value)
+    getUserdata():saveSetting(key, value):flush()
+end
+
 -- Directory this plugin was loaded from, used to find the bundled dictionary.
 local PLUGIN_ROOT = debug.getinfo(1, "S").source:gsub("^@", ""):gsub("[^/\\]+$", "")
 local BUNDLED_DB = PLUGIN_ROOT .. "wordwise.db"
 
 -- Word count N: gloss the N rarest words in the dictionary (rank <= N).
--- Five named presets mirror the pinyin plugin's rank tiers; a custom N can be
+-- Four named presets mirror the pinyin plugin's rank tiers; a custom N can be
 -- typed in the spin widget. Ranks come from the dictionary's `rank` column.
-local WORD_COUNT_PRESETS = { 5000, 15000, 30000, 40000, 50000 }  -- rarest -> all
-local DEFAULT_WORD_COUNT = 30000  -- tier 3 by default
+-- v3.2.12: tiers retuned to the actual rank distribution of the bundled ECDICT
+-- database (48,371 ranked words). In an ordinary novel almost every word is a
+-- high-frequency one sitting at rank 40000+, so the old presets (5000..40000)
+-- all glossed ~5 words per page and looked "broken". New tiers spread over the
+-- range where real reading happens. DEFAULT total is read from the DB below.
+local WORD_COUNT_PRESETS = { 20000, 40000, 47000, 48371 }  -- rarest -> all
+local DEFAULT_WORD_COUNT = 47000  -- tier 3 by default
 local WORD_COUNT_MAX = 55000      -- upper bound for the custom-entry widget
+-- Total number of ranked entries; used to show "N common words are not glossed"
+-- in the custom spin widget. Falls back to the shipped DB's count if unavailable.
+local WORD_COUNT_TOTAL = 48371
 -- Gloss font: use KOReader's CJK body font ("cfont") so Chinese definitions
 -- render with proper glyphs; "infofont" (NotoSans) lacks full CJK coverage.
 local GLOSS_FONT_FACE = "cfont"
 local GLOSS_FONT_SIZE = 14        -- default hint font size (adjustable 6..28)
 local GLOSS_FONT_MIN = 6          -- selectable hint font-size range (slider)
 local GLOSS_FONT_MAX = 28
+-- v2.7.21: the gloss font face is user-selectable. When unset, it follows
+-- GLOSS_FONT_FACE ("cfont", KOReader's CJK body font). A chosen value is a
+-- FreeType font name (e.g. "NotoSansCJKsc-Regular.otf") that Font:getFace
+-- accepts; we verify it against the installed font list before using it.
+local GLOSS_FONT_FACE_SETTING = "wordwise_gloss_font_face"
+local GLOSS_FONT_FACE_DEFAULT = "cfont"  -- "follow body/CJK font"
 -- Maximum number of glosses drawn on any single text line. Lower values keep
 -- the page uncluttered and easier to read; higher values show more words.
 -- 0 means "no limit" (only horizontal de-overlap applies).
@@ -91,27 +215,35 @@ local GLYPH_HEIGHT_RATIO = 1.2     -- glyph height (ascent+descent) / font size
 local DEFAULT_VERT_OFFSET = 0
 local VERT_OFFSET_MIN = -24
 local VERT_OFFSET_MAX = 24
--- Marker under each annotated word: user-pickable DOT, UPWARD ARROW, or a
--- thin UNDERLINE (Kindle-native style). All share one vertical position nudge
--- (marker offset). Dot/arrow have their own size, arrow a stroke thickness;
--- all adjustable via spin widgets, like the gloss position.
-local DEFAULT_MARKER_STYLE = "arrow"     -- "dot" | "arrow" | "underline"
+-- Marker under each annotated word: user-pickable WAVY line, DASHED line, or
+-- a thin solid UNDERLINE (Kindle-native style). All share one vertical
+-- position nudge (marker offset). Each has its own adjustable parameters via
+-- spin widgets, like the gloss position.
+local DEFAULT_MARKER_STYLE = "wavy"     -- "wavy" | "dashed" | "underline"
 local DEFAULT_MARKER_OFFSET = 0
 local MARKER_OFFSET_MIN = -24
 local MARKER_OFFSET_MAX = 24
--- Dot diameter in pixels (used when style = dot).
-local DEFAULT_DOT_SIZE = 8
-local DOT_SIZE_MIN = 2
-local DOT_SIZE_MAX = 24
--- Arrow size = half-height (and half-width) of the upward caret, in pixels.
-local DEFAULT_ARROW_SIZE = 7
-local ARROW_SIZE_MIN = 3
-local ARROW_SIZE_MAX = 14
--- Thickness of the arrow's two diagonal strokes, in pixels. 1 = a single
--- pixel (original caret); larger values paint a t×t square at each point.
-local DEFAULT_ARROW_THICKNESS = 2
-local ARROW_THICKNESS_MIN = 1
-local ARROW_THICKNESS_MAX = 5
+-- Wavy line parameters: stroke thickness, wave height (amplitude) and
+-- half-wavelength in pixels (smaller = denser waves).
+local DEFAULT_WAVY_THICKNESS = 1
+local WAVY_THICKNESS_MIN = 1
+local WAVY_THICKNESS_MAX = 4
+local DEFAULT_WAVY_AMPLITUDE = 2
+local WAVY_AMPLITUDE_MIN = 1
+local WAVY_AMPLITUDE_MAX = 6
+local DEFAULT_WAVY_LENGTH = 5
+local WAVY_LENGTH_MIN = 3
+local WAVY_LENGTH_MAX = 12
+-- Dashed line parameters: stroke thickness, dash length and gap length.
+local DEFAULT_DASHED_THICKNESS = 1
+local DASHED_THICKNESS_MIN = 1
+local DASHED_THICKNESS_MAX = 8
+local DEFAULT_DASHED_LENGTH = 5
+local DASHED_LENGTH_MIN = 2
+local DASHED_LENGTH_MAX = 16
+local DEFAULT_DASHED_GAP = 4
+local DASHED_GAP_MIN = 2
+local DASHED_GAP_MAX = 16
 -- Thickness of the underline marker, in pixels (1 = classic thin Kindle rule).
 local DEFAULT_UNDERLINE_THICKNESS = 1
 local UNDERLINE_THICKNESS_MIN = 1
@@ -131,9 +263,12 @@ local GLOSS_SEP_PAIRS = {
     [GLOSS_SEP_HEXAGON] = { "〔", "〕" },
 }
 -- Display label key for each marker style (used by the picker's title).
+-- v2.7.20: dot/arrow were replaced by wavy/dashed. Old persisted values are
+-- migrated in getMarkerStyle so existing users keep a valid, close-looking
+-- style (dot -> wavy, arrow -> dashed).
 local MARKER_STYLE_L10N = {
-    dot       = "marker_dot",
-    arrow     = "marker_arrow",
+    wavy      = "marker_wavy",
+    dashed    = "marker_dashed",
     underline = "marker_underline",
 }
 
@@ -144,6 +279,52 @@ local GLOSS_SEP_L10N = {
     [GLOSS_SEP_DOUBLE]  = "sep_double",
     [GLOSS_SEP_HEXAGON] = "sep_hexagon",
 }
+
+-- v2.7.21: enumerate the fonts installed on the device for the gloss-font
+-- picker. FontList is KOReader's own registry (bundled fonts + the user's font
+-- directory). Each entry is { face = <name Font:getFace accepts>, label = <ui
+-- name> }. Results are cached for the session (the underlying FontList caches
+-- its own scan, but we avoid building the table on every menu open).
+local gloss_font_cache = nil
+local function scanGlossFonts()
+    if gloss_font_cache then return gloss_font_cache end
+    local out = {}
+    local ok, FontList = pcall(require, "fontlist")
+    if ok and FontList then
+        local ok2, paths = pcall(FontList.getFontList, FontList)
+        if ok2 and type(paths) == "table" then
+            local seen = {}
+            for _, path in ipairs(paths) do
+                local base = path:match("([^/\\]+)$") or path
+                if base ~= "" and not seen[base] then
+                    seen[base] = true
+                    local label = base:gsub("%.[^.]+$", "")  -- strip extension
+                    -- Prefer a readable/localized family name from font metadata.
+                    local localized = nil
+                    if type(FontList.getLocalizedFontName) == "function" then
+                        pcall(function()
+                            localized = FontList:getLocalizedFontName(path, 0)
+                        end)
+                    end
+                    if localized and localized ~= "" then
+                        label = localized
+                    else
+                        local info = type(FontList.fontinfo) == "table"
+                            and FontList.fontinfo[path] or nil
+                        local first = type(info) == "table" and info[1] or nil
+                        if first and type(first.name) == "string" and first.name ~= "" then
+                            label = first.name
+                        end
+                    end
+                    out[#out + 1] = { face = base, label = label }
+                end
+            end
+        end
+    end
+    table.sort(out, function(a, b) return a.label < b.label end)
+    gloss_font_cache = out
+    return out
+end
 
 local WordWise = WidgetContainer:extend{
     name = "wordwise",
@@ -173,6 +354,40 @@ end
 
 function WordWise:getGlossFontSize()
     return G_reader_settings:readSetting("wordwise_gloss_font_size") or GLOSS_FONT_SIZE
+end
+
+-- v2.7.21: which font face the gloss text uses. Unset/"cfont" = follow the
+-- body/CJK font (the historical behaviour). Any other value is a font name
+-- from the installed-font list.
+function WordWise:getGlossFontFace()
+    local v = G_reader_settings:readSetting(GLOSS_FONT_FACE_SETTING)
+    if type(v) ~= "string" or v == "" then return GLOSS_FONT_FACE_DEFAULT end
+    return v
+end
+
+-- Human-readable label of the current face choice, for the menu line.
+function WordWise:getGlossFontFaceLabel()
+    local choice = self:getGlossFontFace()
+    if choice == GLOSS_FONT_FACE_DEFAULT then return self:tr("gloss_font_follow") end
+    for _, f in ipairs(scanGlossFonts()) do
+        if f.face == choice then return f.label end
+    end
+    return choice  -- stale value: show the raw face name
+end
+
+-- Build the TextWidget face for the current font choice + size, with a safe
+-- fallback to cfont if the chosen font was removed or fails to load.
+function WordWise:makeGlossFace(size)
+    local choice = self:getGlossFontFace()
+    local ok, face = true, nil
+    if choice ~= GLOSS_FONT_FACE_DEFAULT then
+        ok, face = pcall(Font.getFace, Font, choice, size)
+    end
+    if not ok or not face then
+        ok, face = pcall(Font.getFace, Font, GLOSS_FONT_FACE, size)
+    end
+    if not ok or not face then return nil end
+    return face
 end
 
 -- Maximum glosses allowed on a single text line (0 = unlimited). Keeps dense
@@ -210,7 +425,33 @@ function WordWise:getGray()
     return G_reader_settings:readSetting("wordwise_gray") == true
 end
 
--- Color of the word marker (dot/arrow/underline), independent of the gloss.
+-- v2.7.4: mark reader-made gloss corrections so they are instantly
+-- distinguishable from dictionary/AI glosses. The marker was a self-drawn
+-- pencil through v2.7.8 and a solid dot in v2.7.9; v2.7.10 settled on the
+-- simple ※ glyph. Default ON: a reader who corrects a gloss wants to see
+-- which ones they touched.
+function WordWise:getMarkCorrected()
+    local v = G_reader_settings:readSetting("wordwise_mark_corrected")
+    if type(v) == "boolean" then return v end
+    return true
+end
+
+-- v2.7.16: the ★ (forced-always-show) and ◆ (AI context gloss) glyphs get
+-- their own switches, independent of ※. All three default ON so the upgrade
+-- keeps the exact current appearance; turning one off hides only its glyph.
+function WordWise:getMarkForced()
+    local v = G_reader_settings:readSetting("wordwise_mark_forced")
+    if type(v) == "boolean" then return v end
+    return true
+end
+
+function WordWise:getMarkAI()
+    local v = G_reader_settings:readSetting("wordwise_mark_ai")
+    if type(v) == "boolean" then return v end
+    return true
+end
+
+-- Color of the word marker (wavy/dashed/underline), independent of the gloss.
 -- If the user has never set it, inherit the legacy wordwise_gray value so an
 -- upgrade keeps the exact same look; once toggled it becomes independent.
 function WordWise:getMarkerGray()
@@ -244,16 +485,19 @@ function WordWise:getExcludeShortWords()
     return G_reader_settings:nilOrTrue("wordwise_exclude_short_words")
 end
 
--- Marker style: "dot" (solid round dot), "arrow" (upward caret), or
--- "underline" (thin Kindle-style rule). Defaults to "arrow" so existing users
--- keep the current look; invalid values -> default.
+-- Marker style: "wavy" (wavy line), "dashed" (dashed line), or "underline"
+-- (thin Kindle-style rule). v2.7.20 replaced dot/arrow with wavy/dashed:
+-- migrate an old persisted value so an upgrade keeps a valid, close-looking
+-- style instead of falling back to the default. Invalid values -> default.
 function WordWise:getMarkerStyle()
     local v = G_reader_settings:readSetting("wordwise_marker_style")
-    if v ~= "dot" and v ~= "arrow" and v ~= "underline" then return DEFAULT_MARKER_STYLE end
+    if v == "dot" then return "wavy" end
+    if v == "arrow" then return "dashed" end
+    if v ~= "wavy" and v ~= "dashed" and v ~= "underline" then return DEFAULT_MARKER_STYLE end
     return v
 end
 
--- Vertical nudge of the marker, in screen pixels, shared by dot and arrow.
+-- Vertical nudge of the marker, in screen pixels, shared by all three styles.
 -- Negative moves it up (closer to / onto the word), positive moves it down.
 -- Migrates the old wordwise_arrow_offset key so existing settings survive.
 function WordWise:getMarkerOffset()
@@ -268,46 +512,49 @@ function WordWise:getMarkerOffset()
     return v
 end
 
--- Dot diameter in pixels, clamped to [DOT_SIZE_MIN, DOT_SIZE_MAX].
-function WordWise:getDotSize()
-    local v = G_reader_settings:readSetting("wordwise_dot_size")
-    if type(v) ~= "number" then return DEFAULT_DOT_SIZE end
+-- Generic clamped integer reader for a marker parameter.
+local function clampedSetting(key, default, vmin, vmax)
+    local v = G_reader_settings:readSetting(key)
+    if type(v) ~= "number" then return default end
     v = math.floor(v)
-    if v < DOT_SIZE_MIN then return DOT_SIZE_MIN end
-    if v > DOT_SIZE_MAX then return DOT_SIZE_MAX end
+    if v < vmin then return vmin end
+    if v > vmax then return vmax end
     return v
 end
 
--- Arrow size (half-height / half-width) in pixels, clamped to range.
-function WordWise:getArrowSize()
-    local v = G_reader_settings:readSetting("wordwise_arrow_size")
-    if type(v) ~= "number" then return DEFAULT_ARROW_SIZE end
-    v = math.floor(v)
-    if v < ARROW_SIZE_MIN then return ARROW_SIZE_MIN end
-    if v > ARROW_SIZE_MAX then return ARROW_SIZE_MAX end
-    return v
+-- Wavy line: stroke thickness, wave height (amplitude), half-wavelength.
+function WordWise:getWavyThickness()
+    return clampedSetting("wordwise_wavy_thickness", DEFAULT_WAVY_THICKNESS,
+        WAVY_THICKNESS_MIN, WAVY_THICKNESS_MAX)
+end
+function WordWise:getWavyAmplitude()
+    return clampedSetting("wordwise_wavy_amplitude", DEFAULT_WAVY_AMPLITUDE,
+        WAVY_AMPLITUDE_MIN, WAVY_AMPLITUDE_MAX)
+end
+function WordWise:getWavyLength()
+    return clampedSetting("wordwise_wavy_length", DEFAULT_WAVY_LENGTH,
+        WAVY_LENGTH_MIN, WAVY_LENGTH_MAX)
 end
 
--- Thickness of the arrow strokes, in pixels, clamped to
--- [ARROW_THICKNESS_MIN, ARROW_THICKNESS_MAX]; invalid/missing -> default.
-function WordWise:getArrowThickness()
-    local v = G_reader_settings:readSetting("wordwise_arrow_thickness")
-    if type(v) ~= "number" then return DEFAULT_ARROW_THICKNESS end
-    v = math.floor(v)
-    if v < ARROW_THICKNESS_MIN then return ARROW_THICKNESS_MIN end
-    if v > ARROW_THICKNESS_MAX then return ARROW_THICKNESS_MAX end
-    return v
+-- Dashed line: stroke thickness, dash length and gap length.
+function WordWise:getDashedThickness()
+    return clampedSetting("wordwise_dashed_thickness", DEFAULT_DASHED_THICKNESS,
+        DASHED_THICKNESS_MIN, DASHED_THICKNESS_MAX)
+end
+function WordWise:getDashedLength()
+    return clampedSetting("wordwise_dashed_length", DEFAULT_DASHED_LENGTH,
+        DASHED_LENGTH_MIN, DASHED_LENGTH_MAX)
+end
+function WordWise:getDashedGap()
+    return clampedSetting("wordwise_dashed_gap", DEFAULT_DASHED_GAP,
+        DASHED_GAP_MIN, DASHED_GAP_MAX)
 end
 
 -- Thickness of the underline marker, in pixels, clamped to
 -- [UNDERLINE_THICKNESS_MIN, UNDERLINE_THICKNESS_MAX]; missing -> default.
 function WordWise:getUnderlineThickness()
-    local v = G_reader_settings:readSetting("wordwise_underline_thickness")
-    if type(v) ~= "number" then return DEFAULT_UNDERLINE_THICKNESS end
-    v = math.floor(v)
-    if v < UNDERLINE_THICKNESS_MIN then return UNDERLINE_THICKNESS_MIN end
-    if v > UNDERLINE_THICKNESS_MAX then return UNDERLINE_THICKNESS_MAX end
-    return v
+    return clampedSetting("wordwise_underline_thickness", DEFAULT_UNDERLINE_THICKNESS,
+        UNDERLINE_THICKNESS_MIN, UNDERLINE_THICKNESS_MAX)
 end
 
 -- Resolve the dictionary path: a user DB in WW_DIR (wordwise.db, else the first
@@ -386,7 +633,7 @@ end
 -- inflected forms of a word are hidden once it is marked known.
 function WordWise:getKnownWords()
     if self.known_words == nil then
-        self.known_words = G_reader_settings:readSetting("wordwise_known_words") or {}
+        self.known_words = readUserData("wordwise_known_words") or {}
     end
     return self.known_words
 end
@@ -399,7 +646,7 @@ function WordWise:setWordKnown(lemma, known)
     if not lemma then return end
     local kw = self:getKnownWords()
     kw[lemma] = known or nil
-    G_reader_settings:saveSetting("wordwise_known_words", kw)
+    writeUserData("wordwise_known_words", kw)
 end
 
 -- v2.5.0: forced-show words. Lemmas the reader marked "显示注释" from the
@@ -410,7 +657,7 @@ end
 -- clears the other for that lemma.
 function WordWise:getForcedWords()
     if self.forced_words == nil then
-        self.forced_words = G_reader_settings:readSetting("wordwise_forced_words") or {}
+        self.forced_words = readUserData("wordwise_forced_words") or {}
     end
     return self.forced_words
 end
@@ -423,7 +670,7 @@ function WordWise:setWordForced(lemma, forced)
     if not lemma then return end
     local fw = self:getForcedWords()
     fw[lemma] = forced or nil
-    G_reader_settings:saveSetting("wordwise_forced_words", fw)
+    writeUserData("wordwise_forced_words", fw)
 end
 
 -- Lifecycle ----------------------------------------------------------------
@@ -431,23 +678,54 @@ end
 function WordWise:init()
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
+    -- v3.2.0: unify ALL user data into the single portable wordwise_userdata.lua.
+    -- The AI cache now lives there as the "wordwise_ai_cache" key instead of a
+    -- separate JSON file, so multi-device sync only has to move ONE file. The AI
+    -- module reads/writes through this backend; no old-cache migration is done.
+    WordWiseAI.setCacheBackend({
+        read = function() return readUserData("wordwise_ai_cache") or {} end,
+        write = function(tbl) writeUserData("wordwise_ai_cache", tbl) end,
+    })
     -- v2.1.0/v2.2.0: load on-device gloss corrections made from the dictionary
-    -- popup. Stored in G_reader_settings so they survive restarts and upgrades.
-    -- Two scopes: per lemma (all forms) and per exact spelling (one form only).
+    -- popup. v2.7.0: stored in the portable userdata file (WW_DIR) so a device
+    -- migration carries them along. Two scopes: per lemma (all forms) and per
+    -- exact spelling (one form only).
     WordWiseDB.setUserCorrections(
-        G_reader_settings:readSetting("wordwise_corrections") or {},
-        G_reader_settings:readSetting("wordwise_corrections_surface") or {})
-    -- Use the CJK body font so Chinese definitions render with full glyph
-    -- coverage (infofont/NotoSans lacks many Chinese glyphs).
-    self.gloss_face = Font:getFace(GLOSS_FONT_FACE, self:getGlossFontSize())
+        readUserData("wordwise_corrections") or {},
+        readUserData("wordwise_corrections_surface") or {})
+    -- Use the CJK body font by default so Chinese definitions render with full
+    -- glyph coverage (infofont/NotoSans lacks many Chinese glyphs); v2.7.21 the
+    -- reader may pick any installed font, with a safe fallback to cfont.
+    self.gloss_face = self:makeGlossFace(self:getGlossFontSize())
     self.hints = {}
     self.ai_seq = 0  -- invalidates AI callbacks from a page we've since left
+    -- v2.7.22: chapter-level AI prefetch state.
+    self.ai_chapter_key = nil       -- chapter currently being/been prefetched
+    self.ai_chapter_seq = 0         -- invalidates prefetch callbacks on chapter change
+    self.ai_chapter_pending = false -- a chapter prefetch is in flight
+    self.ai_chapter_total = 0       -- words queued for this chapter
+    self.ai_chapter_done = 0        -- words answered for this chapter
+    self.ai_chapter_status = ""     -- short status shown in the AI menu
     -- Register the overlay painter with ReaderView.
     self.overlay = { paintTo = function(_, bb, x, y) self:paintHints(bb, x, y) end }
     if self.ui.view then
         self.ui.view:registerViewModule("wordwise", self.overlay)
     end
     self:registerDictButtons()
+    -- v3.0.0: 划词翻译接管。默认开启；检测到其它翻译插件已加载时 live 层会
+    -- 自动让出（见 wordwise_live.conflictPlugin），不会造成双重 patch。
+    self:applyLiveTranslate()
+end
+
+-- v3.0.0: 按开关启用/关闭划词翻译接管。
+function WordWise:applyLiveTranslate()
+    local v = G_reader_settings:readSetting("wordwise_tr_enabled")
+    if v == nil then v = true end  -- 默认开启
+    if v then
+        WordWiseLive:enable()
+    else
+        WordWiseLive:disable()
+    end
 end
 
 -- The lemma this dictionary popup is looking at, if it is a word Word Wise
@@ -596,8 +874,8 @@ end
 -- drops every cached lookup) so edits show up on the current page at once.
 function WordWise:pushCorrections()
     WordWiseDB.setUserCorrections(
-        G_reader_settings:readSetting("wordwise_corrections") or {},
-        G_reader_settings:readSetting("wordwise_corrections_surface") or {})
+        readUserData("wordwise_corrections") or {},
+        readUserData("wordwise_corrections_surface") or {})
 end
 
 -- Current gloss of the exact spelling being looked up (reflects any existing
@@ -612,13 +890,13 @@ end
 function WordWise:saveGlossCorrection(word, lemma, gloss, scope)
     if not word or not lemma or not gloss or gloss == "" then return end
     if scope == "all" then
-        local c = G_reader_settings:readSetting("wordwise_corrections") or {}
+        local c = readUserData("wordwise_corrections") or {}
         c[lemma] = gloss
-        G_reader_settings:saveSetting("wordwise_corrections", c)
+        writeUserData("wordwise_corrections", c)
     else
-        local c = G_reader_settings:readSetting("wordwise_corrections_surface") or {}
+        local c = readUserData("wordwise_corrections_surface") or {}
         c[word] = gloss
-        G_reader_settings:saveSetting("wordwise_corrections_surface", c)
+        writeUserData("wordwise_corrections_surface", c)
     end
     self:pushCorrections()
     self:refresh()
@@ -633,10 +911,10 @@ end
 function WordWise:resetGlossCorrection(word, lemma, scope)
     local key = (scope == "all") and lemma or word
     local setting = (scope == "all") and "wordwise_corrections" or "wordwise_corrections_surface"
-    local c = G_reader_settings:readSetting(setting) or {}
+    local c = readUserData(setting) or {}
     if not c[key] then return end
     c[key] = nil
-    G_reader_settings:saveSetting(setting, c)
+    writeUserData(setting, c)
     self:pushCorrections()
     self:refresh()
     UIManager:show(InfoMessage:new{
@@ -686,18 +964,14 @@ function WordWise:correctionInputDialog(word, lemma, initial)
         dlg.fullscreen = false
         UIManager:close(dlg)
     end
-    -- Primary action first, cancel last: 保存 / 撤销更正 / 清除 / 取消,
-    -- the conventional order on these device dialogs. Cancel is always present
-    -- so there is a reliable way out of the full-screen editor on a Kindle.
+    -- v2.8.1: 取消 first, 保存 last (取消 / 撤销更正 / 清除 / 保存). The reader
+    -- asked to swap 取消 and 保存 so the primary action sits at the right end,
+    -- consistent with the other editing dialogs. Cancel is always present so
+    -- there is a reliable way out of the full-screen editor on a Kindle.
     local buttons = { {
         {
-            text = _("保存"),
-            is_enter_default = true,
-            callback = function()
-                local v = dlg:getInputText():gsub("^%s+", ""):gsub("%s+$", "")
-                closeNoFlash()
-                if v ~= "" then self:confirmGlossCorrection(word, lemma, v) end
-            end,
+            text = _("取消"),
+            callback = function() closeNoFlash() end,
         },
     } }
     -- Undo controls, only when a correction is actually in effect. If both
@@ -719,16 +993,22 @@ function WordWise:correctionInputDialog(word, lemma, initial)
     end
     -- v2.4.3: 清除 wipes the whole input box but keeps the dialog open, so the
     -- reader can long-press to paste a previously copied sense right back in.
-    -- Order is 保存 / 撤销更正 / 清除 / 取消 (清除 immediately before 取消).
+    -- v2.8.1 order: 取消 / 撤销更正 / 清除 / 保存 (保存 is now last).
     table.insert(buttons[1], {
         text = _("清除"),
         callback = function()
             dlg:setInputText("")
         end,
     })
+    -- Primary action last: save (Enter still defaults to this button).
     table.insert(buttons[1], {
-        text = _("取消"),
-        callback = function() closeNoFlash() end,
+        text = _("保存"),
+        is_enter_default = true,
+        callback = function()
+            local v = dlg:getInputText():gsub("^%s+", ""):gsub("%s+$", "")
+            closeNoFlash()
+            if v ~= "" then self:confirmGlossCorrection(word, lemma, v) end
+        end,
     })
     dlg = InputDialog:new{
         title = T(self:tr("corr_input_title"), word, self:currentGlossFor(word)),
@@ -795,6 +1075,217 @@ function WordWise:onCorrectButtonTap(dict_popup)
     self:correctionInputDialog(word, lemma, initial)
 end
 
+-- ===========================================================================
+-- v2.8.0: ON-DEMAND AI context sense. The old design pre-translated the whole
+-- chapter / page automatically, which was slow and produced many glosses that
+-- merely repeated the dictionary. Now AI runs ONLY when the reader long-presses
+-- a word and taps "AI注释语境义" in the dictionary popup. The result is cached
+-- in the SAME per-book file under (lemma + xpointer), so revisiting the spot
+-- reuses it. Nothing is requested in the background any more.
+-- ===========================================================================
+
+-- Locate the long-pressed word on the CURRENT page and return its start/end
+-- xpointer. The dictionary popup only carries the surface word, so scan this
+-- page's visible words for a letters-only match. Bounded by WORD_WALK_GUARD.
+function WordWise:findWordXPointer(doc, word)
+    if not doc then return nil, nil end
+    local surface = (word or ""):gsub("[^%a]", ""):lower()
+    if #surface == 0 then return nil, nil end
+    local page = (doc.getCurrentPage and doc:getCurrentPage()) or 0
+    local start_xp = (doc.getPageXPointer and doc:getPageXPointer(page)) or nil
+    if not start_xp then return nil, nil end
+    local xp = doc:getNextVisibleWordStart(start_xp)
+    local guard = 0
+    while xp and guard < WORD_WALK_GUARD do
+        guard = guard + 1
+        if (doc.isXPointerInCurrentPage and not doc:isXPointerInCurrentPage(xp)) then break end
+        local end_xp = doc:getNextVisibleWordEnd(xp)
+        if not end_xp then break end
+        local w = doc:getTextFromXPointers(xp, end_xp)
+        if w then
+            local k = w:gsub("[^%a]", ""):lower()
+            if k == surface then return xp, end_xp end
+        end
+        local nxt = doc:getNextVisibleWordStart(end_xp)
+        if not nxt or nxt == xp then break end
+        xp = nxt
+    end
+    return nil, nil
+end
+
+-- Apply an AI gloss to the page hint at this exact position (if one exists),
+-- giving it the ◆ marker. v2.8.5: the local dictionary sense is kept too, so
+-- the hint reads "<AI sense>|<local sense>" (◆ added by paintHints). The original
+-- local text is remembered in h.local_gloss so a refresh/rebuild can recompose
+-- the same string instead of stacking AI senses.
+function WordWise:applyOndemandGloss(ctx_key, gloss)
+    local changed = false
+    for _, h in ipairs(self.hints or {}) do
+        if h.ctx_key == ctx_key and gloss ~= "KEEP" and gloss ~= "SKIP" then
+            local local_text = h.local_gloss or h.text
+            local combined = combineAIGloss(gloss, local_text)
+            if h.text ~= combined then
+                h.local_gloss = local_text
+                h.text = combined
+                h.ai_gloss = true
+                changed = true
+            end
+        end
+    end
+    -- v3.2.2 fix: with the new sentence-hash cache key, the FIRST query in a
+    -- book hits a mismatch. computePageHints built h.ctx_key with the xpointer
+    -- (sen_hash was nil because the cache was still empty: cacheCount()==0),
+    -- but this callback's ctx_key uses "H<sentence-hash>". No hint matches, so
+    -- `changed` stays false and the freshly fetched sense never reaches the
+    -- page -- no context sense, no ◆. The cache write (putCache) has already
+    -- happened by now, so force ONE rebuild: with a non-empty cache
+    -- computePageHints now also uses the sentence hash, keys line up, and the
+    -- cached sense (plus ◆) shows. Later queries match directly as before.
+    if not changed and gloss ~= "KEEP" and gloss ~= "SKIP"
+            and WordWiseAI.getCached(ctx_key) then
+        self:refresh()
+        return
+    end
+    if changed then self:refresh() end
+end
+
+-- v2.8.4: the button lives on its own row and its label is the whole feedback
+-- surface. Resolve the live Button widget from the popup so we can flip its
+-- text in place (busy -> result). The registration id is "wordwise_0_ai_gloss"
+-- (the "0_" sorts it onto the top row); look it up by that id. Keep the old
+-- short id as a fallback for safety.
+function WordWise:aiGlossButton(dict_popup)
+    local bt = dict_popup and dict_popup.button_table
+    local by_id = bt and bt.button_by_id
+    if not by_id then return nil end
+    return by_id["wordwise_0_ai_gloss"] or by_id["wordwise_ai_gloss"]
+end
+
+-- Set the AI button label, updating only that button's region.
+function WordWise:setAIGlossButtonLabel(dict_popup, text)
+    local button = self:aiGlossButton(dict_popup)
+    if button then
+        button:setText(text, button.width)
+        UIManager:setDirty(dict_popup, function() return "ui", button.dimen end)
+    end
+    return button
+end
+
+-- Compute the button's initial label for a freshly opened dictionary popup.
+-- v2.8.4: if this exact word at this exact spot already has a cached AI sense,
+-- show "AI语境义：<gloss>" right on the button (no popup); otherwise the plain
+-- "AI注释语境义" call to action. This is used by both registration paths.
+function WordWise:aiGlossButtonText(dict_popup)
+    local lemma = self:dictLemmaFor(dict_popup)
+    if not lemma then return self:tr("ai_context_button") end
+    -- A request is in flight on this popup: keep the busy label even if the
+    -- button table recomputes text_func while we wait.
+    if dict_popup._ww_ai_busy then return self:tr("ai_ondemand_busy") end
+    local ai = WordWiseAI
+    if not (ai.isEnabled() and ai.isConfigured()) then
+        return self:tr("ai_context_button")
+    end
+    self:ensureBookCache()
+    local doc = self.ui and self.ui.document
+    local word = self:dictSurfaceFor(dict_popup) or dict_popup.word
+    -- v3.2.3 fix: do NOT write `local xp, end_xp = doc and self:findWordXPointer(...)`.
+    -- In Lua, `a and f()` keeps only f()'s FIRST return value, so end_xp was
+    -- always nil here. sentenceHashForWord then failed and the lookup key
+    -- fell back to the old xpointer form, which never matched the hash key
+    -- written by the tap callback -- so the button label reset to the default
+    -- after re-opening the popup even though the gloss was cached. Resolve the
+    -- two values in a plain assignment so both survive.
+    local xp, end_xp
+    if doc then xp, end_xp = self:findWordXPointer(doc, word) end
+    if xp then
+        -- v3.2.0: look up by the target sentence's hash (stable across Calibre
+        -- edits / other devices), not the xpointer.
+        local sen_hash = self:sentenceHashForWord(doc, xp, end_xp)
+        local cached = ai.getCached(ai.contextKey(lemma, xp, sen_hash))
+        if cached and cached ~= "KEEP" and cached ~= "SKIP" then
+            return self:tr("ai_ondemand_value", cached)
+        end
+    end
+    return self:tr("ai_context_button")
+end
+
+-- Button callback: fetch (or reuse) the context sense for this specific word.
+-- v2.8.4: ALL feedback is on the button itself -- tap shows "正在AI查询…",
+-- success shows "AI语境义：<gloss>", failure restores the default label.
+-- No InfoMessage popup is shown for success/cache/failure anymore.
+function WordWise:onAIGlossButtonTap(dict_popup)
+    local ai = WordWiseAI
+    local lemma = self:dictLemmaFor(dict_popup)
+    if not lemma then return end
+    self:ensureBookCache()  -- make sure the cache file points at this book
+    local doc = self.ui.document
+    local word = self:dictSurfaceFor(dict_popup) or dict_popup.word
+    local xp, end_xp = self:findWordXPointer(doc, word)
+    if not xp then
+        UIManager:show(InfoMessage:new{ text = self:tr("ai_ondemand_notfound"), timeout = 4 })
+        return
+    end
+    -- v3.2.0: key by target-sentence hash so a later Calibre edit that keeps
+    -- this sentence still hits the same cached sense (and another device with
+    -- the same sentence shares it after sync).
+    local sen_hash = self:sentenceHashForWord(doc, xp, end_xp)
+    local ctx_key = ai.contextKey(lemma, xp, sen_hash)
+
+    -- v2.9.1: the button now shows "AI语境义：<gloss>" when this exact spot has
+    -- a cached sense. Tapping it CANCELS that sense -- delete the single cache
+    -- entry (so it won't resurface on reopen), restore the plain local gloss on
+    -- the page, and reset the button label. This works even if AI is currently
+    -- disabled or async is unavailable, since it needs no network.
+    local cached = ai.getCached(ctx_key)
+    if cached and cached ~= "KEEP" and cached ~= "SKIP" then
+        ai.deleteCache(ctx_key)
+        dict_popup._ww_ai_busy = nil
+        self:setAIGlossButtonLabel(dict_popup, self:tr("ai_context_button"))
+        self:refresh()  -- rebuild hints from cache -> pure local gloss (no ◆)
+        return
+    end
+
+    -- No cached sense: this tap is a real query. Require a working AI setup.
+    if not (ai.isEnabled() and ai.isConfigured() and ai.canAsync()) then
+        UIManager:show(InfoMessage:new{ text = self:tr("ai_ondemand_notready"), timeout = 4 })
+        return
+    end
+
+    -- Immediate busy feedback on the button itself, and remember it so a
+    -- concurrent text_func recompute can't flash the label back to default.
+    dict_popup._ww_ai_busy = true
+    self:setAIGlossButtonLabel(dict_popup, self:tr("ai_ondemand_busy"))
+
+    -- Build the single-word request: context + reference dictionary sense.
+    local snippet = self:getWordContext(doc, xp, end_xp) or ""
+    local db = self:getDB()
+    local entry = db and db:lookup(lemma) or nil
+    local item = { lemma = lemma, snippet = snippet,
+                   gloss = entry and entry.gloss or "", ctx_key = ctx_key }
+
+    local started = ai.queryAsync({ item }, function(glosses, err)
+        dict_popup._ww_ai_busy = nil
+        local g = glosses and glosses[1]
+        if not g or g == "" then
+            self:setAIGlossButtonLabel(dict_popup, self:tr("ai_context_button"))
+            return
+        end
+        -- v2.8.0: on-demand prompt never returns KEEP/SKIP, but sanitizeGloss
+        -- may still surface them from a misbehaving model -- treat as failure.
+        if g == "KEEP" or g == "SKIP" then
+            self:setAIGlossButtonLabel(dict_popup, self:tr("ai_context_button"))
+            return
+        end
+        ai.putCache(ctx_key, g)  -- v2.8.2: writes straight to disk, no flush needed
+        self:applyOndemandGloss(ctx_key, g)
+        self:setAIGlossButtonLabel(dict_popup, self:tr("ai_ondemand_value", g))
+    end, { system_prompt = ai.ondemandSystemPrompt() })
+    if not started then
+        dict_popup._ww_ai_busy = nil
+        self:setAIGlossButtonLabel(dict_popup, self:tr("ai_context_button"))
+    end
+end
+
 -- Add an "I already know this word" button to the dictionary popup. Tapping it
 -- suppresses the Word Wise hint for that word everywhere; on a known word it
 -- flips to "Show Word Wise hint" so the choice is reversible.
@@ -803,15 +1294,60 @@ end
 -- API (used when present), and older builds that instead emit a DictButtonsReady
 -- event -- handled by WordWise:onDictButtonsReady below. Only one path is ever
 -- live on a given build, so the button is never duplicated.
+-- v3.2.5: KOReader 2026.07 changed Button:init() to call text_func() with NO
+-- arguments (frontend/ui/widget/button.lua: `self.text = self.text_func()`).
+-- Our text_func(dict_popup) therefore received nil on the new build and every
+-- button fell back to its initial label when the popup was closed and reopened
+-- (the state itself was stored fine -- only the label was computed from a nil
+-- popup). KOReader's OWN buttons avoid this by capturing the popup in a
+-- closure; note show_func(dict_popup) is still passed the popup on both builds.
+-- So: remember the popup in show_func, and make text_func fall back to that
+-- remembered popup when called with no argument. On older builds where
+-- text_func(dict_popup) IS passed an argument, we prefer that argument. Taps
+-- (callback) always receive the popup, so they are unaffected.
+function WordWise:bindPopupAwareSpec(spec)
+    local last_popup = nil
+    local orig_show = spec.show_func
+    spec.show_func = function(dict_popup)
+        last_popup = dict_popup  -- captured popup, reused by text_func below
+        if orig_show then return orig_show(dict_popup) end
+        return true
+    end
+    local orig_text = spec.text_func
+    if orig_text then
+        spec.text_func = function(dict_popup)
+            return orig_text(dict_popup or last_popup)
+        end
+    end
+    return spec
+end
+
 function WordWise:registerDictButtons()
     if not (self.ui and self.ui.dictionary
             and self.ui.dictionary.addToDictButtons) then
         return
     end
+    -- v2.8.0: on-demand "AI注释语境义" on its OWN row ABOVE the
+    -- 取消注释/显示注释/注释更正 row. Distinct row_group + an id sorting first
+    -- ("wordwise_0_...") keeps it as the top row.
+    self.ui.dictionary:addToDictButtons(self:bindPopupAwareSpec({
+        id = "wordwise_0_ai_gloss",
+        conditional = true,
+        row_group = "wordwise_ai_ondemand",
+        show_func = function(dict_popup)
+            return self:dictLemmaFor(dict_popup) ~= nil
+        end,
+        text_func = function(dict_popup)
+            return self:aiGlossButtonText(dict_popup)
+        end,
+        callback = function(dict_popup)
+            self:onAIGlossButtonTap(dict_popup)
+        end,
+    }))
     -- v2.6.0: "取消注释 / 恢复注释" (the former known-word button, renamed).
     -- id "wordwise_a_hide" sorts first so it sits at the LEFT of the shared
     -- row: "取消注释 / 显示注释 / 注释更正".
-    self.ui.dictionary:addToDictButtons({
+    self.ui.dictionary:addToDictButtons(self:bindPopupAwareSpec({
         id = "wordwise_a_hide",
         conditional = true,
         row_group = "wordwise_actions",
@@ -824,11 +1360,11 @@ function WordWise:registerDictButtons()
         callback = function(dict_popup)
             self:onKnownButtonTap(dict_popup)
         end,
-    })
+    }))
     -- v2.5.0: force this word to show its hint regardless of the word-count
     -- tier. Shares a row_group with the other actions; id sorts between hide
     -- and correct, so the row reads "取消注释 / 显示注释 / 注释更正".
-    self.ui.dictionary:addToDictButtons({
+    self.ui.dictionary:addToDictButtons(self:bindPopupAwareSpec({
         id = "wordwise_always",
         conditional = true,
         row_group = "wordwise_actions",
@@ -841,9 +1377,9 @@ function WordWise:registerDictButtons()
         callback = function(dict_popup)
             self:onForceButtonTap(dict_popup)
         end,
-    })
+    }))
     -- v2.1.0: fix a wrong gloss on-device, from the dictionary popup itself.
-    self.ui.dictionary:addToDictButtons({
+    self.ui.dictionary:addToDictButtons(self:bindPopupAwareSpec({
         id = "wordwise_correct",
         conditional = true,
         row_group = "wordwise_actions",
@@ -856,7 +1392,72 @@ function WordWise:registerDictButtons()
         callback = function(dict_popup)
             self:onCorrectButtonTap(dict_popup)
         end,
-    })
+    }))
+    -- v3.2.5: new KOReader appends all conditional plugin rows to the BOTTOM of
+    -- the popup layout, whereas the add-to-vocabulary row ("vocabulary") is
+    -- insert_first at the top. Our rows used to sit right below "添加到词汇本";
+    -- they now land at the very bottom. Patch buildButtonLayout to move our
+    -- wordwise_* rows back to just below the vocabulary row. This only runs on
+    -- the new addToDictButtons build; old builds use onDictButtonsReady (below)
+    -- which already inserts at the correct spot. We only reorder EXISTING rows
+    -- (never add/remove buttons), so ids, callbacks and button_by_id are intact.
+    self:patchDictButtonLayoutOrder()
+end
+
+-- v3.2.5: reorder the dictionary popup's assembled button rows so our two
+-- conditional rows sit directly under "添加到词汇本" again. Idempotent (a class
+-- flag prevents double-patching) and a no-op if buildButtonLayout is missing or
+-- has an unexpected shape. Does nothing when there is no vocabulary row, so on
+-- wiki pages / custom layouts without that button we leave the order untouched.
+function WordWise:patchDictButtonLayoutOrder()
+    local ok, DQL = pcall(require, "ui/widget/dictquicklookup")
+    if not ok or not DQL or type(DQL.buildButtonLayout) ~= "function" then
+        return
+    end
+    if DQL._wordwise_layout_order_patched then return end
+    local orig_build = DQL.buildButtonLayout
+    DQL.buildButtonLayout = function(self)
+        local buttons = orig_build(self)
+        if type(buttons) ~= "table" then return buttons end
+        -- Collect indexes of our rows and of the vocabulary row.
+        local ww_rows, vocab_row = {}, nil
+        for i, row in ipairs(buttons) do
+            if type(row) == "table" then
+                local is_ww, is_vocab = false, false
+                for _, btn in ipairs(row) do
+                    if type(btn) == "table" and type(btn.id) == "string" then
+                        if btn.id:sub(1, 9) == "wordwise_" then is_ww = true end
+                        if btn.id == "vocabulary" then is_vocab = true end
+                    end
+                end
+                if is_ww then ww_rows[#ww_rows + 1] = i end
+                if is_vocab and not vocab_row then vocab_row = i end
+            end
+        end
+        if #ww_rows == 0 or not vocab_row then return buttons end
+        -- Pull our rows out (bottom-up to keep indexes valid), preserving order.
+        local pulled = {}
+        for k = #ww_rows, 1, -1 do
+            table.insert(pulled, 1, table.remove(buttons, ww_rows[k]))
+        end
+        -- Recompute vocabulary row index after the removals, then insert below it.
+        local target = 0
+        for i, row in ipairs(buttons) do
+            for _, btn in ipairs(row) do
+                if type(btn) == "table" and btn.id == "vocabulary" then
+                    target = i
+                    break
+                end
+            end
+            if target > 0 then break end
+        end
+        if target == 0 then target = #buttons end
+        for j, row in ipairs(pulled) do
+            table.insert(buttons, target + j, row)
+        end
+        return buttons
+    end
+    DQL._wordwise_layout_order_patched = true
 end
 
 -- Older-build hook: inject the button into the popup's button rows just before
@@ -874,9 +1475,18 @@ function WordWise:onDictButtonsReady(dict_popup, buttons)
             break
         end
     end
+    -- v2.8.0: on-demand AI row, inserted ABOVE the three-action row.
+    table.insert(buttons, pos, {
+        {
+            id = "wordwise_0_ai_gloss",
+            text = self:aiGlossButtonText(dict_popup),
+            font_bold = false,
+            callback = function() self:onAIGlossButtonTap(dict_popup) end,
+        },
+    })
     -- v2.6.0: on older builds (no row_group), put all three actions in ONE
     -- row in order: 取消注释 / 显示注释 / 注释更正.
-    table.insert(buttons, pos, {
+    table.insert(buttons, pos + 1, {
         {
             id = "wordwise_a_hide",
             text = self:knownButtonText(lemma),
@@ -909,8 +1519,42 @@ end
 -- drawn in the gap above each line and pushed/lifted to avoid collisions, so
 -- the reader keeps whatever line spacing they prefer (like the pinyin plugin).
 
+-- v2.9.0: tell the (single-file) AI cache which book is open. The key prefix is
+-- now the book's METADATA TITLE (doc:getProps().title), which does not change
+-- when the file is renamed -- so renaming a file no longer invalidates cached
+-- AI senses. If a book has no title metadata we fall back to the file name.
+-- setBook() is idempotent: safe on every reader-ready pass.
+function WordWise:ensureBookCache()
+    local doc = self.ui and self.ui.document
+    if not doc then return end
+
+    -- File-name fallback (basename without extension).
+    local path = doc.file or (doc.getFilePath and doc:getFilePath())
+    local file_name = nil
+    if path and path ~= "" then
+        file_name = path:match("([^/\\]+)$") or path
+        file_name = file_name:gsub("%.[^%.]+$", "")      -- drop extension
+        if file_name == "" then file_name = nil end
+    end
+
+    -- Preferred identity: the book's metadata title, independent of file name.
+    local title = nil
+    if doc.getProps then
+        local ok, props = pcall(doc.getProps, doc)
+        if ok and type(props) == "table" and type(props.title) == "string" then
+            local t = props.title:gsub("^%s+", ""):gsub("%s+$", "")
+            if t ~= "" then title = t end
+        end
+    end
+
+    local name = title or file_name
+    if not name then return end
+    WordWiseAI.setBook(name)
+end
+
 function WordWise:onReaderReady()
     if not self:isSupportedDocument() then return end
+    self:ensureBookCache()
     if self:isEnabled() and self:hasDB() then
         -- The book was left at the raised spacing (persisted per-book) when it
         -- was turned on, so it reopens laid out correctly; just paint the hints.
@@ -922,6 +1566,12 @@ end
 -- prepared statement are released deterministically (rather than at GC).
 function WordWise:onCloseDocument()
     WordWiseAI.cancel()
+    -- v2.8.2: no cache flush here -- on-demand glosses are already on disk.
+    -- v2.7.22: invalidate any chapter-prefetch callback still scheduled, and
+    -- reset per-chapter state so a reopened book starts a fresh prefetch.
+    self.ai_chapter_seq = (self.ai_chapter_seq or 0) + 1
+    self.ai_chapter_key = nil
+    self.ai_chapter_pending = false
     if self.db then
         self.db:close()
         self.db = nil
@@ -929,8 +1579,21 @@ function WordWise:onCloseDocument()
 end
 
 -- Recompute per page turn / re-render.
-function WordWise:onPosUpdate() self:computePageHints() end
-function WordWise:onPageUpdate() self:computePageHints() end
+-- v3.2.4 perf: onPosUpdate and onPageUpdate can both fire for a single page
+-- turn, computing the whole page twice. Coalesce into one compute per tick:
+-- compute synchronously on the first event (so the hints are ready before
+-- KOReader paints this page -> no paint-timing change, no extra setDirty), and
+-- ignore further events until nextTick clears the flag. The next page turn
+-- therefore computes again. Worst case (events in different ticks) behaves
+-- exactly as before, so this is safe.
+function WordWise:schedulePageHints()
+    if self._page_hints_scheduled then return end
+    self._page_hints_scheduled = true
+    self:computePageHints()
+    UIManager:nextTick(function() self._page_hints_scheduled = false end)
+end
+function WordWise:onPosUpdate() self:schedulePageHints() end
+function WordWise:onPageUpdate() self:schedulePageHints() end
 
 -- A KOReader "profile" switch -- or any font / margin / line-height / style
 -- change -- re-renders the document, moving every word to a new position. Our
@@ -952,6 +1615,28 @@ WordWise.onDocumentPartiallyRerendered = WordWise.onDocumentRerendered
 -- Collect a short context snippet around a word for AI disambiguation: take a
 -- few words before and after via crengine's word xpointer APIs, then read the
 -- text of that span. Bounded so a stray xpointer can't run away.
+-- v2.7.11: sentence-boundary positions around center. Returns the byte index
+-- just AFTER the last boundary <= center and the byte index OF the first
+-- boundary > center. ASCII + CJK sentence marks; plain (non-pattern) search so
+-- multibyte CJK punctuation is handled byte-safely.
+local function sentenceBounds(s, center)
+    local marks = { ".", "!", "?", ";", "。", "！", "？", "；" }
+    local last_end, first = 0, nil
+    for _, m in ipairs(marks) do
+        local p = 1
+        while true do
+            local i = s:find(m, p, true)
+            if not i or i > center then break end
+            local e = i + #m - 1
+            if e > last_end then last_end = e end
+            p = i + 1
+        end
+        local j = s:find(m, center + 1, true)
+        if j and (not first or j < first) then first = j end
+    end
+    return last_end, first
+end
+
 function WordWise:getWordContext(doc, xp, end_xp)
     local ok, snippet = pcall(function()
         local n = 8
@@ -970,10 +1655,88 @@ function WordWise:getWordContext(doc, xp, end_xp)
         local t = doc:getTextFromXPointers(a, b)
         if not t then return nil end
         t = t:gsub("%s+", " ")
-        if #t > 160 then t = t:sub(1, 160) end
+        -- v2.7.33: send the target sentence PLUS one sentence on each side.
+        -- v2.7.11 had cut it to the single sentence for cache-fingerprint
+        -- stability, but since v2.7.28 the cache key is (word + xpointer), not
+        -- this text -- so a wider context no longer causes cache churn. The
+        -- extra sentences materially improve polysemy / rarer-sense accuracy.
+        local target = doc:getTextFromXPointers(xp, end_xp)
+        target = target and target:gsub("%s+", " ") or ""
+        if target ~= "" then
+            local at = t:find(target, 1, true)
+            if at then
+                local center = at + math.floor(#target / 2)
+                local s, first = sentenceBounds(t, center)
+                local e = first and (first - 1) or #t
+                -- previous sentence: boundaries before s
+                local ps, _ = sentenceBounds(t, math.max(0, s - 1))
+                local prev = (ps > 0) and t:sub(ps + 1, s):gsub("^%s+", ""):gsub("%s+$", "") or ""
+                -- target sentence
+                local cur = t:sub(s + 1, e):gsub("^%s+", ""):gsub("%s+$", "")
+                -- next sentence: from e+1 to the boundary after it
+                local nxt = ""
+                if first then
+                    local _, nf = sentenceBounds(t, math.min(#t, e + 2))
+                    local ne = nf and (nf - 1) or #t
+                    nxt = t:sub(e + 1, ne):gsub("^%s+", ""):gsub("%s+$", "")
+                end
+                local parts = {}
+                if prev ~= "" then parts[#parts+1] = prev end
+                if cur ~= "" then parts[#parts+1] = cur end
+                if nxt ~= "" then parts[#parts+1] = nxt end
+                if #parts > 0 then t = table.concat(parts, " ") end
+            end
+        end
+        if #t > 320 then t = t:sub(1, 320) end
         return t
     end)
     if ok then return snippet end
+    return nil
+end
+
+-- v3.2.0: compact, stable fingerprint of the sentence containing [xp,end_xp].
+-- Used as the AI-cache key segment instead of the xpointer so that editing the
+-- book in Calibre (which shifts xpointers) does NOT invalidate cached senses as
+-- long as this one sentence is unchanged. Extracts a bounded window around the
+-- target word, isolates the target sentence with sentenceBounds(), normalizes
+-- whitespace and hashes it via WordWiseAI.hashSentence (cross-device stable).
+-- Cheaper than getWordContext(): no three-sentence assembly, capped window.
+function WordWise:sentenceHashForWord(doc, xp, end_xp)
+    if not (doc and xp and end_xp) then return nil end
+    local ok, hash = pcall(function()
+        local n = 12  -- bounded: enough to reach sentence punctuation
+        local a = xp
+        for _ = 1, n do
+            local prev = doc:getPrevVisibleWordStart(a)
+            if not prev or prev == a then break end
+            a = prev
+        end
+        local b = end_xp
+        for _ = 1, n do
+            local nxt = doc:getNextVisibleWordEnd(b)
+            if not nxt or nxt == b then break end
+            b = nxt
+        end
+        local t = doc:getTextFromXPointers(a, b)
+        if not t then return nil end
+        t = t:gsub("%s+", " ")
+        local target = doc:getTextFromXPointers(xp, end_xp)
+        target = target and target:gsub("%s+", " ") or ""
+        local cur = t
+        if target ~= "" then
+            local at = t:find(target, 1, true)
+            if at then
+                local center = at + math.floor(#target / 2)
+                local s, first = sentenceBounds(t, center)
+                local e = first and (first - 1) or #t
+                cur = t:sub(s + 1, e)
+            end
+        end
+        cur = cur:gsub("^%s+", ""):gsub("%s+$", "")
+        if cur == "" then return nil end
+        return WordWiseAI.hashSentence(cur)
+    end)
+    if ok then return hash end
     return nil
 end
 
@@ -1080,9 +1843,29 @@ local function isContractionHead(doc, end_xp)
     return ok and result or false
 end
 
+-- v2.7.22 -------------------------------------------------------------------
+-- Chapter-level AI pre-translation. The classic path translates the page you
+-- are standing on, one page at a time. Here we instead scan EVERY difficult
+-- word of the current chapter (bounded by the TOC) and translate them in the
+-- background before/while the reader moves through it. Results go into the
+-- very same AI cache the page path reads, so from then on each page shows its
+-- AI glosses (◆) instantly. Only the CURRENT chapter is prefetched, never the
+-- whole book, and no screen boxes are cached (a future page may not be laid
+-- out yet) -- the normal per-page pass still owns geometry and painting.
+
+-- Scan a whole chapter's worth of difficult words that have no AI answer yet.
+-- Uses xpointer word navigation, which works across page boundaries, so we can
+-- walk the entire [start_page, end_page] span from a single starting xpointer.
+-- Returns a flat item list (word/lemma/snippet/gloss/ctx_key + page), with the
+-- CURRENT page's words moved to the front so the reader sees results first.
+-- v2.8.0: scanChapterItems/prefetchChapter removed -- AI is now on-demand
+-- from the dictionary popup; no background whole-chapter scanning.
+
 -- Core: enumerate this page's words, keep glosses for the difficult ones -----
 
 function WordWise:computePageHints()
+    -- v2.7.25: ensure the AI cache points at the current book's own file.
+    self:ensureBookCache()
     -- Only invalidate in-flight AI callbacks when the reader actually changed
     -- PAGE. onPosUpdate fires on every tiny re-render (scroll/highlight/dirty);
     -- bumping seq each time discarded every async result => cache stayed 0 and
@@ -1092,6 +1875,8 @@ function WordWise:computePageHints()
     if page ~= self.ai_page then
         self.ai_page = page
         self.ai_seq = (self.ai_seq or 0) + 1
+        -- v2.8.0: on a real page turn, cancel any in-flight on-demand request
+        -- from the page we just left (its gloss belongs to a different spot).
     end
     self.hints = {}
     self.text_col = nil
@@ -1108,6 +1893,10 @@ function WordWise:computePageHints()
     local ai_on = WordWiseAI.isEnabled() and WordWiseAI.isConfigured()
         and WordWiseAI.canAsync()
     local hide_simple = ai_on and WordWiseAI.hideSimple()  -- v1.7: hide AI-judged simple words
+    -- v3.2.4 perf: whether the cache has any entries is constant for the whole
+    -- page. Count once here instead of once per word -- cacheCount() walks the
+    -- entire table, so per-word counting was O(words x cache_size).
+    local cache_has_entries = ai_on and WordWiseAI.cacheCount() > 0
     local ai_items = {}  -- { lemma=, snippet=, gloss=, ctx_key=, hint_index= }
 
     local first_xp, last_xp  -- text span actually laid out on this page
@@ -1160,18 +1949,62 @@ function WordWise:computePageHints()
                         local ctx_key, snippet
                         local ai_cached = false
                         local ai_skip = false  -- v1.7: AI judged this word too simple -> hide entirely
+                        -- v2.7.12: true once the displayed gloss came from AI
+                        -- (a real context gloss, not KEEP/SKIP) -- drives the
+                        -- ◆ marker so AI glosses are distinguishable at a glance.
+                        local ai_gloss = false
                         if ai_on then
-                            snippet = self:getWordContext(doc, xp, end_xp) or ""
-                            ctx_key = WordWiseAI.contextKey(lemma, snippet)
-                            local cached = WordWiseAI.getCached(ctx_key)
-                            if cached then
+                            -- v2.8.0: computePageHints only READS the cache. The
+                            -- expensive getWordContext() snippet is no longer
+                            -- built here -- it is only needed when the reader
+                            -- actively requests an AI sense (onAIGlossButtonTap).
+                            -- v3.2.0: key by the target sentence's hash (stable
+                            -- across Calibre edits / font / re-pagination / other
+                            -- devices). Computing the hash is skipped entirely
+                            -- when this book has no cached senses yet, so opening
+                            -- a fresh book stays as fast as before.
+                            local sen_hash = nil
+                            if cache_has_entries then
+                                sen_hash = self:sentenceHashForWord(doc, xp, end_xp)
+                            end
+                            ctx_key = WordWiseAI.contextKey(lemma, xp, sen_hash)
+                            -- v2.7.11 two-level cache: a word-level verdict
+                            -- (SKIP/KEEP) applies in EVERY sentence, so check it
+                            -- first. Only fall back to the sentence-level gloss
+                            -- when there is no verdict for this word yet.
+                            local verdict = WordWiseAI.getVerdict(lemma)
+                            if verdict then
                                 ai_cached = true
-                                if cached == "SKIP" then
+                                if verdict == "SKIP" then
                                     if hide_simple then
                                         ai_skip = true  -- do not create a hint at all
                                     end  -- else: treat SKIP like KEEP, keep local gloss
-                                elseif cached ~= "KEEP" then
-                                    gloss = cached
+                                end  -- KEEP: local gloss stays
+                            else
+                                local cached = WordWiseAI.getCached(ctx_key)
+                                if cached then
+                                    ai_cached = true
+                                    if cached == "SKIP" then
+                                        if hide_simple then
+                                            ai_skip = true
+                                        end  -- else: treat SKIP like KEEP
+                                    elseif cached ~= "KEEP" then
+                                        -- v2.7.14: if the cached AI answer just
+                                        -- repeats the local gloss, it is not a
+                                        -- context-specific improvement -> keep
+                                        -- the local text and no ◆ marker.
+                                        if sameGloss(cached, entry.gloss) then
+                                            WordWiseAI.putVerdict(lemma, "KEEP")
+                                        else
+                                            -- v2.8.5: show both senses -- the
+                                            -- AI context sense first, then the
+                                            -- local dictionary sense after a
+                                            -- "|" -- so the reader still sees
+                                            -- the word's other meanings.
+                                            gloss = combineAIGloss(cached, entry.gloss)
+                                            ai_gloss = true  -- real AI gloss
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -1187,15 +2020,18 @@ function WordWise:computePageHints()
                                 letters = #key,  -- for glyph-overflow estimate
                                 lemma = lemma,
                                 ctx_key = ctx_key,
+                                -- v2.8.5: pristine local sense, so an AI gloss
+                                -- can be (re)composed as "<AI>|<local>" without
+                                -- stacking on repeated refresh/applies.
+                                local_gloss = entry.gloss,
                                 forced = forced,  -- v2.5.0: keep first at per-line cap
+                                -- v2.7.4: only flag when the text shown is the
+                                -- reader's own correction (not overridden by AI).
+                                corrected = entry.user_corrected == true and gloss == entry.gloss,
+                                -- v2.7.12: the shown gloss came from AI (cached
+                                -- or fresh) -> gets a ◆ marker inside the brackets.
+                                ai_gloss = ai_gloss,
                             }
-                            if ai_on and not ai_cached then
-                                ai_items[#ai_items + 1] = {
-                                    lemma = lemma, snippet = snippet, gloss = entry.gloss,
-                                    ctx_key = ctx_key, hint_index = hint_index,
-                                    difficulty = entry.difficulty, rank = entry.rank,
-                                }
-                            end
                         end
                     end
                 end
@@ -1228,49 +2064,12 @@ function WordWise:computePageHints()
         end
     end
 
-    -- Fire ONE batch AI request for the uncached difficult words on this page.
-    -- The request runs in a forked subprocess (non-blocking); when it returns
-    -- we update only if the reader is still on the same page (ai_seq guard).
-    if ai_on and #ai_items > 0 then
-        local seq = self.ai_seq
-        WordWiseAI.queryAsync(ai_items, function(glosses, err)
-            if seq ~= self.ai_seq then return end  -- really turned to another page
-            if not glosses then return end  -- keep local glosses on failure
-            -- Map ctx_key -> gloss so we can update the current page's hints
-            -- regardless of index shifts from intervening re-renders.
-            local glosses_by_ctx = {}
-            for idx, gloss in pairs(glosses) do
-                local it = ai_items[idx]
-                if it and gloss and gloss ~= "" then
-                    glosses_by_ctx[it.ctx_key] = gloss
-                    WordWiseAI.putCache(it.ctx_key, gloss)
-                end
-            end
-            -- Update the CURRENT page's hints (self.hints may have been rebuilt
-            -- by an intervening onPosUpdate, so use ctx_key, not the old index).
-            -- v1.7: "SKIP" hides the hint entirely (simple/common word); KEEP
-            -- leaves the local gloss; otherwise replace with the context gloss.
-            local changed = false
-            for _, h in ipairs(self.hints or {}) do
-                local g = h.ctx_key and glosses_by_ctx[h.ctx_key]
-                if g then
-                    if g == "SKIP" then
-                        if hide_simple then
-                            if not h.hidden then h.hidden = true; changed = true end
-                        end  -- else: SKIP treated as KEEP, local gloss stays
-                    elseif g ~= "KEEP" and g ~= "" and h.text ~= g then
-                        h.text = g
-                        changed = true
-                    end
-                end
-            end
-            if changed then
-                UIManager:setDirty("all", "ui")
-            end
-        end)
-        -- 'started' is false when another request is still in flight; that's
-        -- fine -- the next page render will pick these words up again.
-    end
+    -- v2.8.0: ON-DEMAND ONLY. No chapter prefetch, no per-page background
+    -- request. computePageHints only READS the cache (see the ai_cached branch
+    -- above): words the reader previously asked about still show their ◆ sense.
+    -- AI is contacted exclusively from the dictionary popup's "AI注释语境义"
+    -- button (onAIGlossButtonTap). This removes the whole-page/whole-chapter
+    -- scans that made opening a book and jumping to search results stutter.
 end
 
 -- Pinyin-style annotation: no caret and no rule above the word. The gloss sits
@@ -1283,43 +2082,42 @@ end
 -- shares the same line-box geometry, this makes the distance identical for all
 -- words -- the old underline drifted because its per-word estimate differed.
 local DOT_RATIO = 0.78   -- fraction down the line box; lands at the glyph bottom
--- Solid round dot under a word: an English-full-stop-like marker. Uses ONLY
--- paintRect (fillCircle crashes on KOReader's FFI BlitBuffer); each row is
--- clipped to a circle by the circle equation, so it looks round at any size.
--- `size` is the diameter in pixels, supplied by the user-adjustable setting.
-local function drawWordDot(bb, cx, cy, color, size)
-    local r = size / 2
-    local x0 = math.floor(cx) - r
-    local y0 = math.floor(cy) - r
-    for row = 0, size - 1 do
-        local dy = row + 0.5 - r
-        local half = math.floor(math.sqrt(r * r - dy * dy) + 0.5)
-        if half > 0 then
-            bb:paintRect(x0 + r - half, y0 + row, half * 2, 1, color)
-        end
+-- Wavy line under a word: a small sine-like ripple spanning the word's own box.
+-- Uses ONLY paintRect (fillCircle crashes on KOReader's FFI BlitBuffer). For
+-- each screen column we place a t×t square at y + amplitude*sin(phase); the
+-- sine is sampled once per column so the wave is smooth at any size. Parameters:
+--   thickness  = stroke width in pixels (square side)
+--   amplitude  = wave height in pixels (peak-to-centre)
+--   half_len   = half wavelength in pixels (smaller = denser ripples)
+local function drawWordWavy(bb, x0, x1, y, color, thickness, amplitude, half_len)
+    if x1 <= x0 then return end
+    local t = thickness
+    local o = math.floor((t - 1) / 2)  -- center the square on the wave line
+    local ybase = math.floor(y)
+    local xa = math.floor(x0)
+    local xb = math.floor(x1)
+    for x = xa, xb - 1 do
+        local phase = (x - xa) * math.pi / half_len
+        local dy = math.floor(amplitude * math.sin(phase) + 0.5)
+        bb:paintRect(x - o, ybase + dy - o, t, t, color)
     end
 end
 
--- Upward arrow: the VERTICAL FLIP of the original wordwise caret. The original
--- drew a downward caret -- two diagonals meeting at a tip BELOW (cx, ytop+half):
---   for i=0,half: pixel(cx-half+i, ytop+i); pixel(cx+half-i, ytop+i)
--- Flipping vertically puts the tip ABOVE at (cx, y) and opens the base below:
---   for i=0,half: pixel(cx-i, y+i); pixel(cx+i, y+i)
--- So the arrow tip points up, straight at the word (whose gloss sits above it).
--- Uses paintRect, the device-proven primitive (NOT fillCircle, which crashed
--- on KOReader's FFI BlitBuffer). At thickness 1 each point is a single pixel,
--- exactly the original caret; thicker values paint a t×t square centered on
--- the point, so the two strokes get proportionally bolder. `size` is the arrow
--- half-height/half-width, supplied by the user-adjustable setting.
-local function drawWordArrow(bb, cx, tip_y, color, thickness, size)
-    local half = size
-    local x = math.floor(cx)
-    local y = math.floor(tip_y)
-    local t = thickness
-    local o = math.floor((t - 1) / 2)  -- center the square on the point
-    for i = 0, half do
-        bb:paintRect(x - i - o, y + i - o, t, t, color)
-        bb:paintRect(x + i - o, y + i - o, t, t, color)
+-- Dashed line under a word: alternating on/off horizontal runs spanning the
+-- word's own box. Uses paintRect (device-proven). Parameters:
+--   thickness = stroke height in pixels
+--   dash_len  = length of a drawn segment in pixels
+--   gap_len   = length of the blank between segments in pixels
+local function drawWordDashed(bb, x0, x1, y, color, thickness, dash_len, gap_len)
+    if x1 <= x0 then return end
+    local period = dash_len + gap_len
+    local xa = math.floor(x0)
+    local xb = math.floor(x1)
+    local x = xa
+    while x < xb do
+        local run = math.min(dash_len, xb - x)
+        bb:paintRect(x, math.floor(y), run, thickness, color)
+        x = x + period
     end
 end
 
@@ -1349,19 +2147,65 @@ end
 
 local PY_GAP = 2  -- same as pinyin plugin: minimum gap between two annotations
 
--- In-line de-overlap, byte-for-byte the pinyin plugin's resolveOverlap:
--- entries = { {cx=word center x, w=annotation width, ...}, ... }. Sorted by cx
--- ascending, each entry gets .left so its left edge is at least prev_right+gap.
-local function resolveOverlap(entries, gap)
+-- In-line de-overlap WITH on-screen clamping. entries = { {cx=word center x,
+-- w=annotation width, ...}, ... }, sorted by cx. Each gloss is centered on its
+-- word when there is room, then squeezed so that BOTH constraints hold:
+--   (a) no two glosses overlap (gap pixels between neighbours),
+--   (b) every gloss stays inside [screen_left, screen_right].
+-- Solving them together matters: clamping only at paint time (v2.7.1) pushed a
+-- right-edge gloss onto its left neighbour and broke de-overlap (v2.7.2 fix).
+-- screen_left/right are in the SAME x-free coordinate as e.left (paint adds x).
+local function resolveOverlap(entries, gap, screen_left, screen_right)
     table.sort(entries, function(a, b) return a.cx < b.cx end)
-    local prev_right
-    for _, e in ipairs(entries) do
-        local left = e.cx - e.w / 2
-        if prev_right and left < prev_right + gap then
-            left = prev_right + gap
+    local n = #entries
+    if n == 0 then return entries end
+    for _, e in ipairs(entries) do e.left = e.cx - e.w / 2 end
+    if screen_left == nil or screen_right == nil then
+        -- Fallback: original push-right-only behaviour (no screen knowledge).
+        local prev_right
+        for _, e in ipairs(entries) do
+            if prev_right and e.left < prev_right + gap then
+                e.left = prev_right + gap
+            end
+            prev_right = e.left + e.w
         end
-        e.left = left
-        prev_right = left + e.w
+        return entries
+    end
+    local bound = n + 2
+    if bound > 24 then bound = 24 end
+    for _ = 1, bound do
+        local changed = false
+        -- Forward: left edge + no overlap with the left neighbour.
+        for i = 1, n do
+            local e = entries[i]
+            local lo = screen_left
+            if i > 1 then
+                local p = entries[i - 1]
+                lo = math.max(lo, p.left + p.w + gap)
+            end
+            if e.left < lo then e.left = lo; changed = true end
+        end
+        -- Backward: right edge + no overlap with the right neighbour.
+        for i = n, 1, -1 do
+            local e = entries[i]
+            local hi = screen_right - e.w
+            if i < n then
+                local nx = entries[i + 1]
+                hi = math.min(hi, nx.left - e.w - gap)
+            end
+            if e.left > hi then e.left = hi; changed = true end
+        end
+        if not changed then break end
+    end
+    -- Final forward pass: never allow overlap (prioritised over the right
+    -- edge if a line simply cannot fit).
+    local prev_right
+    for i = 1, n do
+        local e = entries[i]
+        local lo = screen_left
+        if i > 1 then lo = math.max(lo, prev_right + gap) end
+        if e.left < lo then e.left = lo end
+        prev_right = e.left + e.w
     end
     return entries
 end
@@ -1373,13 +2217,24 @@ function WordWise:paintHints(bb, x, y)
     local show_underline = self:getShowUnderline()
     local marker_style = self:getMarkerStyle()
     local marker_offset = self:getMarkerOffset()
-    local dot_size = self:getDotSize()
-    local arrow_size = self:getArrowSize()
-    local arrow_thickness = self:getArrowThickness()
+    local wavy_thickness = self:getWavyThickness()
+    local wavy_amplitude = self:getWavyAmplitude()
+    local wavy_length = self:getWavyLength()
+    local dashed_thickness = self:getDashedThickness()
+    local dashed_length = self:getDashedLength()
+    local dashed_gap = self:getDashedGap()
     local underline_thickness = self:getUnderlineThickness()
     local gloss_sep = self:getGlossSep()
     local sep_pair = GLOSS_SEP_PAIRS[gloss_sep]
     local face = self.gloss_face
+    -- Gloss-source marks: plain Unicode glyphs placed INSIDE the separator
+    -- brackets right before the gloss. ※ = your own correction, ◆ = AI gloss,
+    -- ★ = a word you forced to always show. Each follows the gloss font and
+    -- color, and each has its OWN switch (v2.7.16). Marks can combine, e.g.
+    -- 『★◆释义』. Turning a switch off hides only that glyph, not the feature.
+    local mark_corrected = self:getMarkCorrected()
+    local mark_forced = self:getMarkForced()
+    local mark_ai = self:getMarkAI()
     -- EXACTLY the pinyin plugin's height model: pinyin_h = floor(font_size*1.55).
     -- A TextWidget painted at iy has its TOP at iy; 1.55*font_size lifts its ink
     -- just above the line box so it hugs the word without pressing onto it. No
@@ -1423,11 +2278,23 @@ function WordWise:paintHints(bb, x, y)
             -- glosses are told apart. The stored h.text is untouched (AI/cache/
             -- SKIP all keep working), and the separator width feeds
             -- resolveOverlap. "none" leaves the gloss bare.
-            local shown = sep_pair
-                and (sep_pair[1] .. h.text .. sep_pair[2])
-                or h.text
+            -- Each mark is gated by its own switch (v2.7.16): turning one off
+            -- hides ONLY the glyph, the underlying behaviour (correction, AI
+            -- replacement, forced display) is untouched. Marks combine:
+            -- 『★释义』, 『★※释义』, 『★◆释义』.
+            local mark = (mark_forced and h.forced) and "★" or ""
+            if mark_corrected and h.corrected then
+                mark = mark .. "※"
+            elseif mark_ai and h.ai_gloss then
+                mark = mark .. "◆"
+            end
+            local lead = sep_pair and sep_pair[1] or nil
+            local tail = sep_pair and sep_pair[2] or nil
+            local inner_text = (lead or "")
+                .. mark
+                .. h.text .. (tail or "")
             local tw = TextWidget:new{
-                text = shown, face = face, bold = false, fgcolor = gloss_color,
+                text = inner_text, face = face, bold = false, fgcolor = gloss_color,
             }
             local w = tw:getWidth()
             -- The marker sits at a FIXED fraction of the line box (glyph
@@ -1438,7 +2305,8 @@ function WordWise:paintHints(bb, x, y)
             local row = rows[iy]
             if not row then row = {}; rows[iy] = row end
             row[#row + 1] = {
-                tw = tw, w = w, cx = box.x + box.w / 2, iy = iy,
+                tw = tw, w = w,
+                cx = box.x + box.w / 2, iy = iy,
                 h = h, rank = h.rank or 0, difficulty = h.difficulty or 5,
                 forced = h.forced == true,  -- v2.5.0: protected at per-line cap
                 marker_y = box.y + box.h * DOT_RATIO + marker_offset,
@@ -1467,21 +2335,40 @@ function WordWise:paintHints(bb, x, y)
             while #sorted > max_per_line do table.remove(sorted) end
             chosen = sorted
         end
-        resolveOverlap(chosen, PY_GAP)
+        -- v2.7.2: solve de-overlap AND screen clamping together inside
+        -- resolveOverlap. Screen edges in this x-free coordinate: the paint
+        -- step adds x, so visible range is [-x, sw-x].
+        local sw = bb:getWidth() or 0
+        if sw > 0 then
+            resolveOverlap(chosen, PY_GAP, -x, sw - x)
+        else
+            resolveOverlap(chosen, PY_GAP)
+        end
         for _, e in ipairs(chosen) do
             -- pinyin paints at (left + x, iy + y); do the same, verbatim.
-            e.tw:paintTo(bb, math.floor(e.left) + x, e.iy + y)
-            -- The only marker under the WORD (not the gloss): a solid dot, an
-            -- upward arrow, or a thin underline spanning the word's own box.
+            -- e.left is already clamped in resolveOverlap; no paint-time
+            -- adjustment, so de-overlap stays intact.
+            -- v2.7.15: the mark(s) (if any, ★/※/◆) are baked into the single TextWidget text,
+            -- so there is one paintTo -- exactly the plain-gloss path.
+            -- e.left is the left edge of the whole box (already clamped).
+            local px = math.floor(e.left) + x
+            local py = e.iy + y
+            e.tw:paintTo(bb, px, py)
+            -- The only marker under the WORD (not the gloss): a wavy line, a
+            -- dashed line, or a thin solid underline -- all spanning the word's
+            -- own box (v2.7.20 replaced the old dot/arrow point markers).
             if show_underline then
-                if marker_style == "dot" then
-                    drawWordDot(bb, e.cx + x, e.marker_y + y, marker_color, dot_size)
+                if marker_style == "wavy" then
+                    drawWordWavy(bb, e.word_x0 + x, e.word_x1 + x,
+                        e.marker_y + y, marker_color,
+                        wavy_thickness, wavy_amplitude, wavy_length)
                 elseif marker_style == "underline" then
                     drawWordUnderline(bb, e.word_x0 + x, e.word_x1 + x,
                         e.marker_y + y, marker_color, underline_thickness)
-                else
-                    drawWordArrow(bb, e.cx + x, e.marker_y + y, marker_color,
-                        arrow_thickness, arrow_size)
+                else  -- dashed
+                    drawWordDashed(bb, e.word_x0 + x, e.word_x1 + x,
+                        e.marker_y + y, marker_color,
+                        dashed_thickness, dashed_length, dashed_gap)
                 end
             end
             e.tw:free()
@@ -1498,6 +2385,21 @@ end
 
 function WordWise:setWordCount(value)
     G_reader_settings:saveSetting("wordwise_word_count", value)
+    self:refresh()
+end
+
+function WordWise:setMarkCorrected(on)
+    G_reader_settings:saveSetting("wordwise_mark_corrected", on)
+    self:refresh()
+end
+
+function WordWise:setMarkForced(on)
+    G_reader_settings:saveSetting("wordwise_mark_forced", on)
+    self:refresh()
+end
+
+function WordWise:setMarkAI(on)
+    G_reader_settings:saveSetting("wordwise_mark_ai", on)
     self:refresh()
 end
 
@@ -1525,7 +2427,14 @@ end
 function WordWise:setGlossFontSize(value)
     G_reader_settings:saveSetting("wordwise_gloss_font_size", value)
     -- rebuild the cached face; paintHints re-measures gloss widths from it
-    self.gloss_face = Font:getFace(GLOSS_FONT_FACE, value)
+    self.gloss_face = self:makeGlossFace(value)
+    self:refresh()
+end
+
+-- v2.7.21: persist the chosen gloss font face and rebuild the cached face.
+function WordWise:setGlossFontFace(value)
+    G_reader_settings:saveSetting(GLOSS_FONT_FACE_SETTING, value)
+    self.gloss_face = self:makeGlossFace(self:getGlossFontSize())
     self:refresh()
 end
 
@@ -1557,18 +2466,33 @@ function WordWise:setMarkerOffset(value)
     self:refresh()
 end
 
-function WordWise:setDotSize(value)
-    G_reader_settings:saveSetting("wordwise_dot_size", value)
+function WordWise:setWavyThickness(value)
+    G_reader_settings:saveSetting("wordwise_wavy_thickness", value)
     self:refresh()
 end
 
-function WordWise:setArrowSize(value)
-    G_reader_settings:saveSetting("wordwise_arrow_size", value)
+function WordWise:setWavyAmplitude(value)
+    G_reader_settings:saveSetting("wordwise_wavy_amplitude", value)
     self:refresh()
 end
 
-function WordWise:setArrowThickness(value)
-    G_reader_settings:saveSetting("wordwise_arrow_thickness", value)
+function WordWise:setWavyLength(value)
+    G_reader_settings:saveSetting("wordwise_wavy_length", value)
+    self:refresh()
+end
+
+function WordWise:setDashedThickness(value)
+    G_reader_settings:saveSetting("wordwise_dashed_thickness", value)
+    self:refresh()
+end
+
+function WordWise:setDashedLength(value)
+    G_reader_settings:saveSetting("wordwise_dashed_length", value)
+    self:refresh()
+end
+
+function WordWise:setDashedGap(value)
+    G_reader_settings:saveSetting("wordwise_dashed_gap", value)
     self:refresh()
 end
 
@@ -1610,7 +2534,7 @@ end
 
 function WordWise:addToMainMenu(menu_items)
     menu_items.wordwise = {
-        text = _("单词释义标注"),
+        text = _("语言释义标注"),
         -- 直接挂在"工具"一级分组下（与"更多工具"并列，更靠前、更显眼），
         -- 与汉字注音插件的位置一致。空 sorting_hint 会变成孤儿项导致不显示。
         sorting_hint = "tools",
@@ -1618,11 +2542,24 @@ function WordWise:addToMainMenu(menu_items)
     }
 end
 
--- Human label for a word-count tier, e.g. "1 - 仅最稀有的 500 词".
+-- Human label for a word-count tier, e.g. "1 - 极少：只标最生僻的词".
+-- v3.2.12: show the plain-language density label only; the raw word count is
+-- deliberately hidden here (it used to read "最难的 N 词" and made readers
+-- think N was how many words get glossed on the page).
 function WordWise:tierLabel(i)
-    local count = WORD_COUNT_PRESETS[i]
     local desc = self:tr("tier_desc_" .. i)
-    return T(_("%1 - %2 词：%3"), i, count, desc)
+    return T(_("%1 - %2"), i, desc)
+end
+
+-- v3.2.12: plain-language hint for a custom count N. A high N glosses more
+-- words; equivalently, the (TOTAL - N) most common words are left un-glossed.
+-- Showing THAT small number is far more intuitive on a novel than the large N.
+-- e.g. N=47000 -> "不标注最常见的 1371 个词". Clamped at 0 so an N above the
+-- dictionary total can never show a negative count.
+function WordWise:customSkippedHint(n)
+    local total = WORD_COUNT_TOTAL
+    local skipped = math.max(0, total - (n or 0))
+    return T(self:tr("word_count_skipped"), skipped)
 end
 
 -- Build a live-preview SpinWidget menu item. Centralizes the spin boilerplate
@@ -1659,11 +2596,11 @@ function WordWise:spinItem(key, get, set, vmin, vmax, default, need_marker)
     }
 end
 
--- v2.6.1: "关于" entry in the plugin menu — version / author / origin, shown in
+-- v2.7.0: "关于" entry in the plugin menu — version / author / origin, shown in
 -- a scrollable text viewer so long text stays readable on a Kindle.
 function WordWise:showAbout()
-    local text = _([[插件名称：单词释义标注（Word Wise 中文版）
-当前版本：v2.6.1
+    local text = T(_([[插件名称：语言释义标注（LanguageWise）
+当前版本：v%1
 插件制作人：yuhouhong
 开源许可：GPL-3.0（与 KOReader 一致）
 
@@ -1672,12 +2609,12 @@ function WordWise:showAbout()
 
 · 内置中文释义词库：由 ECDICT（开源英汉词典，GPL/MIT 许可）生成，约 4.8 万词条。词库数据版权归 ECDICT 原作者所有。
 
-在上述基础上新增的主要功能：TextWidget 逐字绘制、行内推挤防重叠、贴字形定位，不改书籍行距，词数分档与自定义、选词排除规则、屈折词还原与错译修正、查词即校正（本地修正表）、强制显示/取消注释、释义外观与单词标记的全面可调、AI 语境释义等。
+在上述基础上新增的主要功能：TextWidget 逐字绘制、行内推挤防重叠、贴字形定位，不改书籍行距，词数分档与自定义、选词排除规则、屈折词还原与错译修正、查词即校正（本地修正表）、强制显示/取消注释、释义外观与单词标记的全面可调、AI 语境释义，以及划词翻译（多引擎）等。
 
 【一句话简介】
-像 Kindle 的 Word Wise 一样在英文难词上方显示简短中文释义，但几乎每一个细节都可以由读者自己调。]])
+像 Kindle 的 Word Wise 一样在英文难词上方显示简短中文释义、并支持选中整段文字翻译，但几乎每一个细节都可以由读者自己调。]]), PLUGIN_VERSION)
     UIManager:show(TextViewer:new{
-        title = _("关于 单词释义标注"),
+        title = _("关于 语言释义标注"),
         text = text,
     })
 end
@@ -1705,6 +2642,37 @@ function WordWise:getSubMenu()
                         if touchmenu_instance then touchmenu_instance:updateItems() end
                     end,
                 })
+            end,
+        },
+        -- v2.7.21: gloss font face picker (installed fonts + "follow body font").
+        {
+            text_func = function()
+                return T(self:tr("gloss_font_menu"), self:getGlossFontFaceLabel())
+            end,
+            enabled_func = doc_db,
+            help_text = self:tr("gloss_font_help"),
+            sub_item_table_func = function()
+                local items = {}
+                -- Default: follow KOReader's CJK body font (the old behaviour).
+                items[#items + 1] = {
+                    text = self:tr("gloss_font_follow"),
+                    checked_func = function()
+                        return self:getGlossFontFace() == GLOSS_FONT_FACE_DEFAULT
+                    end,
+                    radio = true,
+                    callback = function() self:setGlossFontFace(GLOSS_FONT_FACE_DEFAULT) end,
+                }
+                for _, f in ipairs(scanGlossFonts()) do
+                    items[#items + 1] = {
+                        text = f.label,
+                        checked_func = function()
+                            return self:getGlossFontFace() == f.face
+                        end,
+                        radio = true,
+                        callback = function() self:setGlossFontFace(f.face) end,
+                    }
+                end
+                return items
             end,
         },
         self:spinItem("vert_offset",
@@ -1739,6 +2707,27 @@ function WordWise:getSubMenu()
             enabled_func = doc_db,
             help_text = self:tr("gray_help"),
             callback = function() self:setGray(not self:getGray()) end,
+        },
+        {
+            text = self:tr("mark_corrected"),
+            checked_func = function() return self:getMarkCorrected() end,
+            enabled_func = doc_db,
+            help_text = self:tr("mark_corrected_help"),
+            callback = function() self:setMarkCorrected(not self:getMarkCorrected()) end,
+        },
+        {
+            text = self:tr("mark_forced"),
+            checked_func = function() return self:getMarkForced() end,
+            enabled_func = doc_db,
+            help_text = self:tr("mark_forced_help"),
+            callback = function() self:setMarkForced(not self:getMarkForced()) end,
+        },
+        {
+            text = self:tr("mark_ai"),
+            checked_func = function() return self:getMarkAI() end,
+            enabled_func = doc_db,
+            help_text = self:tr("mark_ai_help"),
+            callback = function() self:setMarkAI(not self:getMarkAI()) end,
         },
         {
             text_func = function()
@@ -1794,23 +2783,23 @@ function WordWise:getSubMenu()
         {
             text_func = function()
                 local style = self:getMarkerStyle()
-                local name = self:tr(MARKER_STYLE_L10N[style] or "marker_arrow")
+                local name = self:tr(MARKER_STYLE_L10N[style] or "marker_wavy")
                 return T(self:tr("marker_style_menu"), name)
             end,
             enabled_func = doc_db,
             help_text = self:tr("marker_style_help"),
             sub_item_table = {
                 {
-                    text = self:tr("marker_dot"),
-                    checked_func = function() return self:getMarkerStyle() == "dot" end,
+                    text = self:tr("marker_wavy"),
+                    checked_func = function() return self:getMarkerStyle() == "wavy" end,
                     radio = true,
-                    callback = function() self:setMarkerStyle("dot") end,
+                    callback = function() self:setMarkerStyle("wavy") end,
                 },
                 {
-                    text = self:tr("marker_arrow"),
-                    checked_func = function() return self:getMarkerStyle() == "arrow" end,
+                    text = self:tr("marker_dashed"),
+                    checked_func = function() return self:getMarkerStyle() == "dashed" end,
                     radio = true,
-                    callback = function() self:setMarkerStyle("arrow") end,
+                    callback = function() self:setMarkerStyle("dashed") end,
                 },
                 {
                     text = self:tr("marker_underline"),
@@ -1824,18 +2813,30 @@ function WordWise:getSubMenu()
             function() return self:getMarkerOffset() end,
             function(v) self:setMarkerOffset(v) end,
             MARKER_OFFSET_MIN, MARKER_OFFSET_MAX, DEFAULT_MARKER_OFFSET, true),
-        self:spinItem("dot_size",
-            function() return self:getDotSize() end,
-            function(v) self:setDotSize(v) end,
-            DOT_SIZE_MIN, DOT_SIZE_MAX, DEFAULT_DOT_SIZE, true),
-        self:spinItem("arrow_size",
-            function() return self:getArrowSize() end,
-            function(v) self:setArrowSize(v) end,
-            ARROW_SIZE_MIN, ARROW_SIZE_MAX, DEFAULT_ARROW_SIZE, true),
-        self:spinItem("arrow_thickness",
-            function() return self:getArrowThickness() end,
-            function(v) self:setArrowThickness(v) end,
-            ARROW_THICKNESS_MIN, ARROW_THICKNESS_MAX, DEFAULT_ARROW_THICKNESS, true),
+        self:spinItem("wavy_thickness",
+            function() return self:getWavyThickness() end,
+            function(v) self:setWavyThickness(v) end,
+            WAVY_THICKNESS_MIN, WAVY_THICKNESS_MAX, DEFAULT_WAVY_THICKNESS, true),
+        self:spinItem("wavy_amplitude",
+            function() return self:getWavyAmplitude() end,
+            function(v) self:setWavyAmplitude(v) end,
+            WAVY_AMPLITUDE_MIN, WAVY_AMPLITUDE_MAX, DEFAULT_WAVY_AMPLITUDE, true),
+        self:spinItem("wavy_length",
+            function() return self:getWavyLength() end,
+            function(v) self:setWavyLength(v) end,
+            WAVY_LENGTH_MIN, WAVY_LENGTH_MAX, DEFAULT_WAVY_LENGTH, true),
+        self:spinItem("dashed_thickness",
+            function() return self:getDashedThickness() end,
+            function(v) self:setDashedThickness(v) end,
+            DASHED_THICKNESS_MIN, DASHED_THICKNESS_MAX, DEFAULT_DASHED_THICKNESS, true),
+        self:spinItem("dashed_length",
+            function() return self:getDashedLength() end,
+            function(v) self:setDashedLength(v) end,
+            DASHED_LENGTH_MIN, DASHED_LENGTH_MAX, DEFAULT_DASHED_LENGTH, true),
+        self:spinItem("dashed_gap",
+            function() return self:getDashedGap() end,
+            function(v) self:setDashedGap(v) end,
+            DASHED_GAP_MIN, DASHED_GAP_MAX, DEFAULT_DASHED_GAP, true),
         self:spinItem("underline_thickness",
             function() return self:getUnderlineThickness() end,
             function(v) self:setUnderlineThickness(v) end,
@@ -1848,14 +2849,31 @@ function WordWise:getSubMenu()
             enabled_func = doc_db,
             callback = function() self:setEnabled(not self:isEnabled()) end,
         },
+        -- v3.1.1: 划词翻译开关提到一级菜单，与「开启单词注释」平级。两者互不依赖。
+        -- 显示实际接管状态（冲突时会让出、显示未开启）；冲突时置灰，原因见划词翻译子菜单。
+        {
+            text = self:tr("tr_enable_main"),
+            checked_func = function() return WordWiseLive:enabled() end,
+            enabled_func = function() return not WordWiseLive:conflict() end,
+            help_text = self:tr("tr_enable_main_help"),
+            callback = function()
+                local v = G_reader_settings:readSetting("wordwise_tr_enabled")
+                if v == nil then v = true end
+                G_reader_settings:saveSetting("wordwise_tr_enabled", not v)
+                self:applyLiveTranslate()
+            end,
+        },
         {
             text_func = function()
                 local n = self:getWordCount()
                 local tier = self:currentTier()
                 if tier > 0 then
-                    return T(self:tr("word_count_menu_tier"), tier, n)
+                    -- v3.2.12: name the tier in plain language, not "最难的 N 词".
+                    return T(self:tr("word_count_menu_tier"), self:tr("tier_desc_" .. tier))
                 end
-                return T(self:tr("word_count_menu_custom"), n)
+                -- v3.2.12: custom count keeps the number, but adds how many
+                -- of the most common words are skipped (the intuitive measure).
+                return T(self:tr("word_count_menu_custom"), n, self:customSkippedHint(n))
             end,
             enabled_func = doc_db,
             help_text = self:tr("word_count_help"),
@@ -1871,25 +2889,41 @@ function WordWise:getSubMenu()
                 end
                 items[#items + 1] = {
                     text_func = function()
-                        return T(self:tr("word_count_custom_menu"), self:getWordCount())
+                        local n = self:getWordCount()
+                        return T(self:tr("word_count_custom_menu"), n, self:customSkippedHint(n))
                     end,
                     checked_func = function() return self:currentTier() == 0 end,
                     radio = true,
                     keep_menu_open = true,
                     callback = function(touchmenu_instance)
-                        UIManager:show(SpinWidget:new{
+                        -- v3.2.12: the info line explains in plain language what
+                        -- the number means, and updates live as the value is spun:
+                        -- "标注最稀有的 47000 个词；不标注最常见的 1371 个词。"
+                        -- SpinWidget.info_text is a static string, and its update()
+                        -- rebuilds the title bar from self.info_text on every
+                        -- value change, so wrap update() to recompute it first.
+                        local spin = SpinWidget:new{
                             title_text = self:tr("word_count_custom_title"),
-                            info_text = self:tr("word_count_custom_info"),
                             value = self:getWordCount(),
                             value_min = 1,
                             value_max = WORD_COUNT_MAX,
                             value_step = 500,
                             ok_text = _("设定"),
-                            callback = function(spin)
-                                self:setWordCount(spin.value)
+                            callback = function(sw)
+                                self:setWordCount(sw.value)
                                 if touchmenu_instance then touchmenu_instance:updateItems() end
                             end,
-                        })
+                        }
+                        local base_update = spin.update
+                        spin.update = function(sw, pv, pvi)
+                            local v = pv or sw.value
+                            sw.info_text = T(self:tr("word_count_custom_info"), v, self:customSkippedHint(v))
+                            return base_update(sw, pv, pvi)
+                        end
+                        -- Set the initial info line before the widget first draws.
+                        spin.info_text = T(self:tr("word_count_custom_info"),
+                            spin.value, self:customSkippedHint(spin.value))
+                        UIManager:show(spin)
                     end,
                 }
                 return items
@@ -1945,9 +2979,19 @@ function WordWise:getSubMenu()
             text = self:tr("ai_menu"),
             sub_item_table_func = function() return self:getAISubMenu() end,
         },
-        -- v2.6.1: 关于入口，紧接在 AI 释义下面。
+        -- v3.0.0: 划词翻译（接管 KOReader 的「翻译」菜单，多引擎）。
         {
-            text = _("关于（v2.6.1）"),
+            text = self:tr("tr_menu"),
+            sub_item_table_func = function() return self:getTranslateSubMenu() end,
+        },
+        -- v3.2.0: 标注同步——多台设备之间合并个人数据（单文件）。
+        {
+            text = self:tr("sync_menu"),
+            sub_item_table_func = function() return self:getSyncSubMenu() end,
+        },
+        -- 关于入口，紧接在 AI 释义下面。版本号取 PLUGIN_VERSION 单一来源。
+        {
+            text = T(_("关于（v%1）"), PLUGIN_VERSION),
             callback = function() self:showAbout() end,
         },
     }
@@ -1987,16 +3031,6 @@ function WordWise:getAISubMenu()
             callback = function()
                 ai.setEnabled(not ai.isEnabled())
                 if not ai.isEnabled() then ai.cancel() end
-                self:refresh()
-            end,
-        },
-        {
-            -- v1.7: hide words the AI judges too simple (no annotation at all).
-            -- Off => SKIP is treated like KEEP (local gloss shows as before).
-            text = self:tr("ai_hide_simple"),
-            checked_func = function() return ai.hideSimple() end,
-            callback = function()
-                ai.setHideSimple(not ai.hideSimple())
                 self:refresh()
             end,
         },
@@ -2085,6 +3119,229 @@ function WordWise:getAISubMenu()
             end,
         },
     }
+end
+
+-- v3.0.0: 划词翻译设置（多引擎）。默认复用「AI 释义」已填的 endpoint/key/model，
+-- 用户无需重复配置即可用 OpenAI 兼容引擎做划词翻译；另可选 DeepL / DeepSeek /
+-- Google 端点。
+function WordWise:getTranslateSubMenu()
+    local live = WordWiseLive
+    local tr = WordWiseTranslate
+    local conflict = live:conflict()
+    local items = {}
+
+    -- v3.1.1: 启用开关已移到一级菜单（与「开启单词注释」平级），此处只保留冲突提示。
+    if conflict then
+        items[#items+1] = {
+            text = self:tr("tr_conflict", conflict),
+            enabled_func = function() return false end,
+        }
+    end
+
+    -- 引擎选择：单选。切换后用 applyLiveTranslate 确保 patch 仍在（引擎是运行时读取）。
+    items[#items+1] = {
+        text_func = function()
+            return self:tr("tr_engine", self:tr("tr_engine_" .. tr.getEngine()))
+        end,
+        help_text = self:tr("tr_engine_help"),
+        sub_item_table_func = function()
+            local engs = { "openai", "deepseek", "deepl", "google" }
+            local out = {}
+            for _, e in ipairs(engs) do
+                out[#out+1] = {
+                    text = self:tr("tr_engine_" .. e),
+                    checked_func = function() return tr.getEngine() == e end,
+                    radio = true,
+                    callback = function() tr.setEngine(e) end,
+                }
+            end
+            return out
+        end,
+    }
+
+    -- 当前引擎的配置状态 + 引擎专属设置（仅显示当前引擎相关项）。
+    items[#items+1] = {
+        text_func = function() return self:tr("tr_status", tr.configSummary()) end,
+        enabled_func = function() return false end,
+    }
+
+    local eng_items = {}
+    if tr.getEngine() == "deepl" then
+        eng_items = {
+            {
+                text_func = function()
+                    local k = tr.get("deepl_key")
+                    return self:tr("tr_deepl_key", k ~= "" and (k:sub(1,4).."..."..k:sub(-4)) or self:tr("tr_notset"))
+                end,
+                keep_menu_open = true,
+                callback = function() self:aiInputDialog(self:tr("tr_deepl_key_title"), tr.get("deepl_key"), function(v) tr.set("deepl_key", v) end) end,
+            },
+            {
+                text_func = function() return self:tr("tr_deepl_server", tr.get("deepl_server") ~= "" and tr.get("deepl_server") or self:tr("tr_deepl_server_default")) end,
+                help_text = self:tr("tr_deepl_server_help"),
+                keep_menu_open = true,
+                callback = function() self:aiInputDialog(self:tr("tr_deepl_server_title"), tr.get("deepl_server"), function(v) tr.set("deepl_server", v) end) end,
+            },
+        }
+    elseif tr.getEngine() == "deepseek" then
+        eng_items = {
+            {
+                text_func = function()
+                    local k = tr.get("deepseek_key")
+                    return self:tr("tr_deepseek_key", k ~= "" and (k:sub(1,4).."..."..k:sub(-4)) or self:tr("tr_notset"))
+                end,
+                keep_menu_open = true,
+                callback = function() self:aiInputDialog(self:tr("tr_deepseek_key_title"), tr.get("deepseek_key"), function(v) tr.set("deepseek_key", v) end) end,
+            },
+            {
+                text_func = function() return self:tr("tr_deepseek_base", tr.get("deepseek_base") ~= "" and tr.get("deepseek_base") or "https://api.deepseek.com") end,
+                keep_menu_open = true,
+                callback = function() self:aiInputDialog(self:tr("tr_deepseek_base_title"), tr.get("deepseek_base"), function(v) tr.set("deepseek_base", v) end) end,
+            },
+            {
+                text_func = function() return self:tr("tr_deepseek_model", tr.get("deepseek_model") ~= "" and tr.get("deepseek_model") or "deepseek-chat") end,
+                keep_menu_open = true,
+                callback = function() self:aiInputDialog(self:tr("tr_deepseek_model_title"), tr.get("deepseek_model"), function(v) tr.set("deepseek_model", v) end) end,
+            },
+        }
+    elseif tr.getEngine() == "openai" then
+        eng_items = {
+            {
+                text = self:tr("tr_openai_reuse"),
+                enabled_func = function() return false end,
+            },
+            {
+                text_func = function()
+                    local m = tr.get("openai_model")
+                    return self:tr("tr_openai_model", m ~= "" and m or self:tr("tr_openai_model_follow"))
+                end,
+                help_text = self:tr("tr_openai_model_help"),
+                keep_menu_open = true,
+                callback = function()
+                    self:aiInputDialog(self:tr("tr_openai_model_title"), tr.get("openai_model"),
+                        function(v) tr.set("openai_model", v) end)
+                end,
+            },
+        }
+    else
+        eng_items = {
+            { text = self:tr("tr_google_note"), enabled_func = function() return false end },
+        }
+    end
+    for _, it in ipairs(eng_items) do items[#items+1] = it end
+
+    -- 目标语言 + 测试翻译（复用已配置引擎，真正发一次请求）。
+    items[#items+1] = {
+        text_func = function() return self:tr("tr_target_lang", tr.getTargetLanguage()) end,
+        enabled_func = function() return false end,
+    }
+    items[#items+1] = {
+        text = self:tr("tr_test"),
+        keep_menu_open = true,
+        callback = function()
+            if not tr.isConfigured() then
+                UIManager:show(InfoMessage:new{ text = self:tr("tr_not_configured"), timeout = 4 })
+                return
+            end
+            UIManager:show(InfoMessage:new{ text = self:tr("tr_testing"), timeout = 2 })
+            local translated, err = live:translateText("The quick brown fox jumps over the lazy dog.", tr.getTargetLanguage(), "en")
+            if translated then
+                UIManager:show(InfoMessage:new{ text = T(self:tr("tr_test_ok"), translated), timeout = 8 })
+            else
+                local msg = (err and err.message) or self:tr("tr_test_fail")
+                UIManager:show(InfoMessage:new{ text = self:tr("tr_test_fail") .. ": " .. msg, timeout = 8 })
+            end
+        end,
+    }
+    items[#items+1] = {
+        text = self:tr("tr_help"),
+        keep_menu_open = true,
+        callback = function() UIManager:show(InfoMessage:new{ text = self:tr("tr_help_text"), timeout = 12 }) end,
+    }
+    return items
+end
+
+-- v3.2.0: 标注同步子菜单——多台 Kindle 之间合并个人数据，只需搬运一个文件。
+function WordWise:getSyncSubMenu()
+    local sync = WordWiseSync
+    local items = {}
+
+    -- 状态：本机各类数据条数 + 同步文件是否存在。
+    items[#items+1] = {
+        text_func = function()
+            local c = sync.localCounts()
+            return self:tr("sync_status",
+                c.wordwise_known_words or 0, c.wordwise_forced_words or 0,
+                (c.wordwise_corrections or 0) + (c.wordwise_corrections_surface or 0),
+                c.wordwise_ai_cache or 0)
+        end,
+        enabled_func = function() return false end,
+    }
+
+    -- 导出：把全部数据写进一个 JSON 文件，用户拷到其它设备。
+    items[#items+1] = {
+        text = self:tr("sync_export"),
+        keep_menu_open = true,
+        callback = function()
+            local ok, total_or_err = sync.export()
+            if ok then
+                UIManager:show(InfoMessage:new{
+                    text = self:tr("sync_exported", total_or_err, sync.syncFilePath()), timeout = 8 })
+            else
+                UIManager:show(InfoMessage:new{ text = self:tr("sync_error", tostring(total_or_err)), timeout = 8 })
+            end
+        end,
+    }
+
+    -- 导入并合并：先看文件内容摘要，确认后合并（只增不删、冲突以文件为准）。
+    items[#items+1] = {
+        text = self:tr("sync_import"),
+        keep_menu_open = true,
+        callback = function()
+            local ok, info = sync.inspect()
+            if not ok then
+                UIManager:show(InfoMessage:new{ text = self:tr("sync_no_file", tostring(info)), timeout = 8 })
+                return
+            end
+            local summary = self:tr("sync_import_summary",
+                info.wordwise_known_words or 0, info.wordwise_forced_words or 0,
+                (info.wordwise_corrections or 0) + (info.wordwise_corrections_surface or 0),
+                info.wordwise_ai_cache or 0, tostring(info.exported_at or ""))
+            UIManager:show(ConfirmBox:new{
+                text = summary .. "\n\n" .. self:tr("sync_confirm"),
+                ok_text = self:tr("sync_do_import"),
+                cancel_text = self:tr("sync_cancel"),
+                ok_callback = function()
+                    local iok, res = sync.importMerge()
+                    if not iok then
+                        UIManager:show(InfoMessage:new{ text = self:tr("sync_error", tostring(res)), timeout = 8 })
+                        return
+                    end
+                    -- 让所有内存态立即反映合并结果。
+                    self.known_words = nil
+                    self.forced_words = nil
+                    self:pushCorrections()
+                    -- AI 缓存：后端数据已变，强制 AI 模块下次重新读取。
+                    WordWiseAI.setCacheBackend({
+                        read = function() return readUserData("wordwise_ai_cache") or {} end,
+                        write = function(tbl) writeUserData("wordwise_ai_cache", tbl) end,
+                    })
+                    self:refresh()
+                    UIManager:show(InfoMessage:new{
+                        text = self:tr("sync_imported", res.total or 0), timeout = 6 })
+                end,
+            })
+        end,
+    }
+
+    -- 用法说明。
+    items[#items+1] = {
+        text = self:tr("sync_help"),
+        keep_menu_open = true,
+        callback = function() UIManager:show(InfoMessage:new{ text = self:tr("sync_help_text"), timeout = 15 }) end,
+    }
+
+    return items
 end
 
 function WordWise:onWordWiseToggle()
