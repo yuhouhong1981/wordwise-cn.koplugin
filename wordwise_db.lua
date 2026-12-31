@@ -26,6 +26,10 @@ local LOOKUP_SQL_NORANK = "SELECT short_def, difficulty, 0 AS rank FROM entries 
 -- was->be). Resolving to the BASE keeps entry.key = base, so all lemma-keyed
 -- features (known/forced/corrections/AI verdict cache) stay consistent.
 local FORM_SQL = "SELECT base FROM form WHERE form = ?1 LIMIT 1;"
+-- v3.76: optional word->IPA table (US IPA from open-learner-dict, with
+-- ECDICT phonetics normalised for the remaining words). Absent in custom DBs
+-- is normal and simply means no phonetic is shown.
+local PHONETIC_SQL = "SELECT ipa FROM phonetic WHERE word = ?1 LIMIT 1;"
 
 local WordWiseDB = {}
 WordWiseDB.__index = WordWiseDB
@@ -36,6 +40,164 @@ local function shorten(def)
     def = def:gsub("^%s+", ""):gsub("%s+$", "")
     if def == "" then return nil end
     return def
+end
+
+-- v3.52: when a surface word is a VERB inflection resolved through the form
+-- table to a lemma that is both verb and noun/adjective (e.g. flung -> fling
+-- "n.投掷 v.投;丢下;抛弃"), the lemma's noun sense would otherwise be shown
+-- first and mislead the reader into thinking the past tense has a noun sense.
+-- For verb inflections only, keep ONLY the verb POS group(s) and drop the
+-- noun/adjective/adv senses; noun plurals (pearls -> pearl) and the base words
+-- themselves are left untouched. -s/-es forms are deliberately excluded
+-- because they are ambiguous between noun plurals and 3rd-person singular verbs.
+local POS_TAGS = {}
+for p in ("n a v adv prep pron num vt int pl interj conj abbr vi vbl aux adj art ad na pref comb sth phr"):gmatch("%S+") do
+    POS_TAGS[p] = true
+end
+local VERB_TAGS = { v = true, vt = true, vi = true, vbl = true, aux = true }
+local SENT = "\1"
+-- Irregular past / past-participle verb forms from the form table whose shape
+-- carries no -ed/-ing/-en suffix (foci/geese/mice are noun plurals -> excluded).
+local IRREGULAR_VERB_FORMS = {
+    awoke = true, borne = true, bade = true, curst = true, dealt = true,
+    drank = true, dreamt = true, dript = true, fought = true, flung = true,
+    flew = true, flown = true, fraid = true, girt = true, gave = true,
+    hid = true, jigsawn = true, leant = true, lain = true, mistook = true,
+    outlaid = true, overthrown = true, relaid = true, rode = true, rang = true,
+    shewn = true, shone = true, shown = true, sank = true, slept = true,
+    slid = true, slung = true, sown = true, spelt = true, sprang = true,
+    stood = true, stank = true, strode = true, strid = true, tore = true,
+    wove = true, wept = true, wrapt = true, wrung = true,
+}
+
+local function isVerbInflection(form)
+    if form:sub(-2) == "ed" or form:sub(-3) == "ing" or form:sub(-2) == "en" then
+        return true
+    end
+    return IRREGULAR_VERB_FORMS[form] == true
+end
+
+local function groupPos(g)
+    local p = g:gsub("^[; ]+", ""):match("^([a-z]+)%.")
+    return (p and POS_TAGS[p]) and p or nil
+end
+
+-- Keep only verb POS group(s); drop noun/adjective/adv senses. No-op when
+-- there is no verb group (so a weird entry can never be emptied).
+local function verbOnlyGloss(gloss)
+    -- Prefix a separator so the first POS group is matched uniformly; require a
+    -- real separator before a POS tag so "&adj." / "(v." are not split.
+    local tagged = (" " .. gloss):gsub("([; ])([a-z]+)%.", function(sep, p)
+        if POS_TAGS[p] then return SENT .. sep .. p .. "." end
+        return sep .. p .. "."
+    end)
+    local groups, start = {}, 1
+    while true do
+        local i = tagged:find(SENT, start, true)
+        if not i then
+            groups[#groups + 1] = tagged:sub(start)
+            break
+        end
+        if i > start then groups[#groups + 1] = tagged:sub(start, i - 1) end
+        start = i + 1
+    end
+    local function body(g) local s = g:gsub("^[; ]+", ""); return s end
+    local parts = {}
+    for _, g in ipairs(groups) do
+        if VERB_TAGS[groupPos(g)] then
+            local c = body(g)
+            if c ~= "" then parts[#parts + 1] = c end
+        end
+    end
+    if #parts == 0 then return gloss end
+    return table.concat(parts, " ")
+end
+
+function WordWiseDB:_formVerbFirst(result, surface)
+    if result and result.gloss and isVerbInflection(surface) then
+        result.gloss = verbOnlyGloss(result.gloss)
+    end
+    return result
+end
+
+-- v3.55: a surface -ly adverb with no own entry and no form-table mapping is
+-- resolved by stripping -ly (e.g. interrogatively -> interrogative). The lemma
+-- often carries a mixed POS gloss ("n.疑问词;问号 a.疑惑的"), which makes the
+-- adverb look like it has noun/adjective senses. Chinese adjective and adverb
+-- senses usually differ only in 的/地, so show the adverbial reading only:
+--   * if the lemma already has an adv. group, keep ONLY the adv. group(s);
+--   * else if it has an a. group, keep ONLY that group, relabel a. -> adv.
+--     and turn a trailing 的 into 地 on each semicolon-separated sense;
+--   * otherwise leave the gloss untouched.
+-- Pure display layer; the database is unchanged. Words with their own entry
+-- (quickly, happily, slowly...) and form-table inflections are unaffected.
+local DE, DI = "的", "地"
+local SEMI_CN = "；"
+local function deify(s)
+    -- Match semicolons as literal strings: a Lua character class [;；] would
+    -- treat each UTF-8 byte of the full-width ； as a delimiter and corrupt
+    -- Chinese characters that happen to contain those bytes.
+    local out, pos = {}, 1
+    while true do
+        local i1 = s:find(";", pos, true)
+        local i2 = s:find(SEMI_CN, pos, true)
+        local i = i1 or i2
+        if i2 and (not i1 or i2 < i1) then i = i2 end
+        local seg = s:sub(pos, (i or (#s + 1)) - 1)
+        local sep = ""
+        if i then sep = (i == i1) and ";" or SEMI_CN end
+        local t = seg:gsub("^%s+", ""):gsub("%s+$", "")
+        if t:sub(-#DE) == DE then t = t:sub(1, -#DE - 1) .. DI end
+        out[#out + 1] = t .. sep
+        if not i then break end
+        pos = i + #sep
+    end
+    return table.concat(out)
+end
+
+local function adverbOnlyGloss(gloss)
+    local tagged = (" " .. gloss):gsub("([; ])([a-z]+)%.", function(sep, p)
+        if POS_TAGS[p] then return SENT .. sep .. p .. "." end
+        return sep .. p .. "."
+    end)
+    local groups, start = {}, 1
+    while true do
+        local i = tagged:find(SENT, start, true)
+        if not i then
+            groups[#groups + 1] = tagged:sub(start)
+            break
+        end
+        if i > start then groups[#groups + 1] = tagged:sub(start, i - 1) end
+        start = i + 1
+    end
+    local function body(g) return g:gsub("^[; ]+", "") end
+    local has_adv, has_a = false, false
+    for _, g in ipairs(groups) do
+        local p = groupPos(g)
+        if p == "adv" then has_adv = true end
+        if p == "a" then has_a = true end
+    end
+    if not (has_adv or has_a) then return gloss end
+    local parts = {}
+    for _, g in ipairs(groups) do
+        local p, c = groupPos(g), body(g)
+        if c ~= "" then
+            if p == "adv" then
+                parts[#parts + 1] = c
+            elseif not has_adv and p == "a" then
+                parts[#parts + 1] = "adv." .. deify(c:sub(3))
+            end
+        end
+    end
+    if #parts == 0 then return gloss end
+    return table.concat(parts, " ")
+end
+
+function WordWiseDB:_lyAdverb(result, surface)
+    if result and result.gloss and #surface >= 5 and surface:sub(-2) == "ly" then
+        result.gloss = adverbOnlyGloss(result.gloss)
+    end
+    return result
 end
 
 -- Common nouns/adjectives that happen to end in a stripped suffix but are NOT
@@ -49,17 +211,21 @@ local NO_DEINFLECT = {
     morning = true, evening = true, passing = true,
 }
 
--- Bare -ing stems that ARE real dictionary words but are the WRONG lemma when
--- reached by de-inflection: the -ing form's true base is the stem..e variant.
--- Candidates are tried bare-stem-first, so without this the lookup stops at the
--- wrong entry: fading -> fad "时尚" (should be fade "褪色"), writing -> writ
--- "令状" (should be write), hating -> hat "帽子" (should be hate). Listing a
--- stem here skips the bare form so stem..e is tried instead. The plain word
--- itself (fad/writ/hat) and non-ing suffixes are unaffected.
-local DEINFLECT_BLOCK_STEM = {
-    fad  = true,   -- fading  -> fade  (褪色), not fad (时尚)
-    writ = true,   -- writing -> write (书写), not writ (令状)
-    hat  = true,   -- hating  -> hate  (憎恨), not hat (帽子)
+-- v3.30: -ing de-inflection tries stem..e BEFORE the bare stem. When both are
+-- real entries, stem..e is the true base in the overwhelming majority of cases:
+-- chasing -> chase (追逐), not chas "底盘"; fading -> fade (褪色), not fad "时尚";
+-- writing -> write (书写), not writ "令状"; hating -> hate (憎恨), not hat "帽子";
+-- emphasising -> emphasise, not emphasis; grading -> grade, not grad.
+-- The handful of exceptions where the bare stem IS the true base (and stem..e
+-- is an obscure/archaic word) are listed here so they still resolve first.
+-- The plain word itself (bell/form/...) and non-ing suffixes are unaffected.
+local DEINFLECT_PREFER_STEM = {
+    bell = true,   -- belling  -> bell  (铃), not belle (美女)
+    form = true,   -- forming  -> form  (形成), not forme (形式)
+    hook = true,   -- hooking  -> hook  (钩), not hooke
+    pool = true,   -- pooling  -> pool  (水池), not poole
+    seal = true,   -- sealing  -> seal  (密封), not seale
+    sky  = true,   -- skying   -> sky   (天空), not skye
 }
 
 -- A handful of shipped-DB entries carry a WRONG Chinese gloss: the sense was
@@ -88,6 +254,26 @@ local DEF_CORRECTIONS = {
 -- Lookup priority: surface > lemma > DEF_CORRECTIONS > raw dictionary gloss.
 local USER_CORRECTIONS = {}
 local USER_SURFACE_CORRECTIONS = {}
+
+-- v3.9: reader notes on apostrophe contractions (don't/can't/it's...) are
+-- keyed by the apostrophe-stripped form (dont/cant/its). To give such a note a
+-- real word frequency — so it obeys the density tier instead of always showing
+-- — map the key to the expanded root word and read that root's rank from the
+-- dictionary. e.g. dont->do, cant->can, hes->he, ive->have. Roots with no
+-- standalone entry (did/had/has/were) resolve through the form->base map by
+-- _contractionRank() below.
+local CONTRACTION_ROOTS = {
+    dont="do", cant="can", wont="will", isnt="is", arent="are", wasnt="was",
+    werent="were", doesnt="does", didnt="did", havent="have", hasnt="has",
+    hadnt="had", couldnt="could", wouldnt="would", shouldnt="should",
+    mustnt="must", neednt="need", im="i", ive="have", id="had",
+    ill="will", youre="you", youve="have", youll="will", youd="had",
+    hes="he", shes="she", its="it", lets="let", weve="we", well="we",
+    wed="we", theyre="they", theyve="they", theyll="they", theyd="they",
+    thats="that", theres="there", heres="here", wheres="where", whats="what",
+    hows="how", whys="why", whos="who", whens="when", aint="ain",
+    oclock="clock", shant="shall", hed="he",
+}
 
 -- Track open instances so a correction edit can drop every cache at once:
 -- lookup() caches per surface word (including negative results), so without
@@ -146,14 +332,18 @@ local function candidates(w)
     end
     if n >= 6 and w:sub(-3) == "ing" then
         local stem = w:sub(1, n - 3)
-        -- Skip bare stems that are known collision words (fad/writ/hat): those
-        -- would wrongly win over the intended stem..e base (fade/write/hate).
-        if not DEINFLECT_BLOCK_STEM[stem] then
-            add(stem)                          -- hurrying -> hurry, going -> go
-        end
-        add(stem .. "e")                       -- making -> make, fading -> fade
         if w:sub(n - 3, n - 3) == w:sub(n - 4, n - 4) then
             add(w:sub(1, n - 4))               -- running -> run
+        end
+        -- v3.30: prefer stem..e over the bare stem so chasing -> chase, not
+        -- chas "底盘". DEINFLECT_PREFER_STEM flips the order for the rare
+        -- bare-stem bases (belling -> bell, not belle).
+        if DEINFLECT_PREFER_STEM[stem] then
+            add(stem)                          -- belling -> bell
+            add(stem .. "e")
+        else
+            add(stem .. "e")                   -- making -> make, chasing -> chase
+            add(stem)                          -- going -> go, forming -> form
         end
     end
     return out
@@ -187,6 +377,11 @@ function WordWiseDB.open(path)
         local fs = conn:prepare(FORM_SQL)
         if fs then self.form_stmt = fs end
     end)
+    self.phonetic_stmt = nil
+    pcall(function()
+        local ps = conn:prepare(PHONETIC_SQL)
+        if ps then self.phonetic_stmt = ps end
+    end)
     return self
 end
 
@@ -208,6 +403,23 @@ function WordWiseDB:_formBase(key)
     return base
 end
 
+-- v3.76: optional IPA for an exact key, from the phonetic table. Returns nil
+-- for custom DBs without that table or words with no recorded pronunciation.
+function WordWiseDB:_phonetic(key)
+    if not self.phonetic_stmt or not key then return nil end
+    local ipa = nil
+    local ok = pcall(function()
+        local ps = self.phonetic_stmt
+        ps:reset():clearbind()
+        ps:bind(key)
+        local row = ps:step()
+        if row and row[1] and row[1] ~= "" then ipa = tostring(row[1]) end
+        ps:clearbind():reset()
+    end)
+    if not ok then return nil end
+    return ipa
+end
+
 -- One raw lookup of an exact key. Returns {gloss, difficulty, rank} or nil.
 function WordWiseDB:_query(key)
     local result = nil
@@ -227,7 +439,8 @@ function WordWiseDB:_query(key)
                 if correction then gloss = correction end
                 -- key is the lemma that actually matched (a de-inflected
                 -- candidate), so callers can suppress every surface form of it.
-                result = { gloss = gloss, difficulty = difficulty, rank = rank, key = key }
+                result = { gloss = gloss, difficulty = difficulty, rank = rank, key = key,
+                           phonetic = self:_phonetic(key) }
             end
         end
         self.stmt:clearbind():reset()
@@ -246,20 +459,31 @@ function WordWiseDB:lookup(word)
     if cached ~= nil then
         return cached or nil
     end
-    -- v2.7.19: if the DB carries a form->base map, try it first. This covers
-    -- inflections the suffix rules can't derive (happier->happy, was->be,
-    -- titmice->titmouse). It resolves to the BASE, so entry.key stays the
-    -- lemma and all lemma-keyed features remain consistent. The suffix rules
-    -- below still run as a fallback for forms the map doesn't list.
-    local result = nil
-    local base = self:_formBase(key)
-    if base and base ~= key then
-        result = self:_query(base)
+    -- v3.67: resolution order is 1) exact entry, 2) form->base map, 3) suffix
+    -- de-inflection candidates. An exact entry always wins over the form map so
+    -- a stale form mapping can never shadow a legitimate standalone entry (and
+    -- no verb-first filtering is applied to a standalone entry). The form map
+    -- covers inflections the suffix rules can't derive (happier->happy, was->be,
+    -- titmice->titmouse); resolving to the BASE keeps entry.key = lemma so all
+    -- lemma-keyed features remain consistent.
+    local result = self:_query(key)
+    if not result then
+        local base = self:_formBase(key)
+        if base and base ~= key then
+            result = self:_query(base)
+            if result then self:_formVerbFirst(result, key) end
+        end
     end
     if not result then
         for _, cand in ipairs(candidates(key)) do
             result = self:_query(cand)
-            if result then break end
+            if result then
+                -- v3.55: resolved by stripping -ly -> adverbial reading only
+                if cand == key:sub(1, #key - 2) and key:sub(-2) == "ly" then
+                    self:_lyAdverb(result, key)
+                end
+                break
+            end
         end
     end
     -- v2.2.0: apply on-device corrections at the surface level, AFTER the raw
@@ -289,6 +513,7 @@ function WordWiseDB:lookup(word)
                 difficulty = result.difficulty,
                 rank = result.rank,
                 key = result.key,   -- lemma kept, so "known word" hiding still works
+                phonetic = result.phonetic,
                 -- v2.7.4: flag reader-made corrections so main.lua can prefix
                 -- them with a pencil (✎). DEF_CORRECTIONS (built-in fixes) and
                 -- AI glosses deliberately carry no flag.
@@ -316,6 +541,91 @@ function WordWiseDB:lookup(word)
     return result
 end
 
+-- v3.6: look up ONLY a reader-added note for this exact surface spelling.
+-- Unlike lookup(), this NEVER consults the shipped dictionary and never
+-- de-inflects. Needed for apostrophe words (don't/can't/it's...): after
+-- stripping the apostrophe the key collides with an unrelated real entry
+-- (cant="伪善之言", wont="习惯", its="它的"), so a normal lookup would gloss
+-- the contraction with that wrong word. The caller uses this to decide:
+-- note present -> show that note; no note -> skip the contraction head rather
+-- than mislabel it. Returns the same synthesised entry shape as lookup()'s
+-- user-note branch (rank=1, user_added=true), or nil.
+-- v3.9: rank of a contraction's expanded root word. Used so a reader note on
+-- "don't" inherits the frequency of "do" and obeys the density tier. Falls
+-- back to the form->base map for roots with no standalone entry (did->do,
+-- had->have, were->be). Returns 1 (rarest, always shown) when unresolved.
+function WordWiseDB:_contractionRank(key)
+    local root = CONTRACTION_ROOTS[key]
+    if not root then return 1 end
+    local e = self:_query(root)
+    if not e then
+        local base = self:_formBase(root)
+        if base and base ~= root then e = self:_query(base) end
+    end
+    if e and e.rank and e.rank > 0 then return e.rank end
+    return 1
+end
+
+function WordWiseDB:lookupNoteOnly(word)
+    if not word or word == "" then return nil end
+    local key = word:lower()
+    local note = USER_SURFACE_CORRECTIONS[key]
+    if not note then return nil end
+    return {
+        gloss = note,
+        difficulty = 1,
+        rank = self:_contractionRank(key),  -- v3.9: expanded root's frequency
+        key = key,
+        user_added = true,
+        user_corrected = true,
+        contraction_note = true,  -- v3.9: let main.lua apply the density tier
+    }
+end
+
+-- v3.6: look up the SHIPPED DICTIONARY ONLY — never apply any on-device note
+-- or correction (neither surface nor lemma). Needed for the apostrophe
+-- collision case: when the page shows a REAL word with no apostrophe (ill,
+-- wont, cant, its, were, shed, well, wed...) whose key is shared with a
+-- reader-added apostrophe note (I'll, won't, can't...), lookup() would let the
+-- note override the dictionary and mislabel the real word. This method skips
+-- ALL note overrides so the real word shows its true dictionary gloss. It
+-- otherwise mirrors lookup(): same form->base map, same de-inflection
+-- candidates, same DEF_CORRECTIONS, and a separate cache so it can never be
+-- polluted by lookup()'s note-overridden entries for the same key.
+function WordWiseDB:lookupDictOnly(word)
+    if not word or word == "" then return nil end
+    local key = word:lower()
+    self.dict_only_cache = self.dict_only_cache or {}
+    local cached = self.dict_only_cache[key]
+    if cached ~= nil then return cached or nil end
+    -- v3.67: an exact entry always wins over the form->base map. If the surface
+    -- word has its own entry, show it directly (no verb-first filtering); only
+    -- fall back to form de-inflection when there is no exact entry. This prevents
+    -- a stale form mapping from shadowing a legitimate standalone entry.
+    local result = self:_query(key)
+    if not result then
+        local base = self:_formBase(key)
+        if base and base ~= key then
+            result = self:_query(base)
+            if result then self:_formVerbFirst(result, key) end
+        end
+    end
+    if not result then
+        for _, cand in ipairs(candidates(key)) do
+            result = self:_query(cand)
+            if result then
+                -- v3.55: resolved by stripping -ly -> adverbial reading only
+                if cand == key:sub(1, #key - 2) and key:sub(-2) == "ly" then
+                    self:_lyAdverb(result, key)
+                end
+                break
+            end
+        end
+    end
+    self.dict_only_cache[key] = result or false
+    return result
+end
+
 -- v3.2.15: is this surface word present in the SHIPPED dictionary (ignoring
 -- any reader-added note)? Used by main.lua to decide which popup buttons to
 -- show: in-dictionary words keep the full button set, out-of-dictionary words
@@ -331,6 +641,28 @@ function WordWiseDB:hasEntry(word)
         if self:_query(cand) then return true end
     end
     return false
+end
+
+-- v3.18: number of dictionary entries that a density of n leaves un-glossed,
+-- i.e. COUNT(*) WHERE rank > n (the exact complement of the rank <= n rule in
+-- main.lua). Unlike TOTAL - n, this stays accurate even when rank values have
+-- gaps (deleted entries) or duplicates (inflections inheriting their base's
+-- rank). Uses idx_rank, so it is an indexed count. Returns nil for custom DBs
+-- without a rank column, letting main.lua fall back to a constant.
+function WordWiseDB:countAboveRank(n)
+    local out
+    local ok, err = pcall(function()
+        local stmt = self.conn:prepare("SELECT COUNT(*) FROM entries WHERE rank > ?1;")
+        if not stmt then return end
+        stmt:bind(tonumber(n) or 0)
+        local row = stmt:step()
+        if row then out = tonumber(row[1]) end
+        stmt:close()
+    end)
+    if not ok then
+        logger.warn("WordWiseDB: countAboveRank failed", tostring(err))
+    end
+    return out
 end
 
 function WordWiseDB:close()

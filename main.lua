@@ -101,7 +101,10 @@ end
 -- (fullname + description) and README.md (version head + changelog). That's it
 -- -- the menu and About text below follow automatically, so they can never
 -- drift out of sync again.
-local PLUGIN_VERSION = "3.5"
+-- VERSIONING RULE: skip any version number containing the digit four
+-- (e.g. go straight from 3.53 to 3.55); the user does not want that digit
+-- in version numbers.
+local PLUGIN_VERSION = "3.80"
 
 -- v2.7.14: an AI gloss that merely repeats the local dictionary gloss adds no
 -- context-specific value. Treat it as KEEP: leave the local text alone and do
@@ -234,9 +237,11 @@ local BUNDLED_DB = PLUGIN_ROOT .. "wordwise.db"
 local WORD_COUNT_PRESETS = { 20000, 30000, 40000, 48372 }  -- rarest -> all
 local DEFAULT_WORD_COUNT = 45000  -- custom default (between tier 3 and 4)
 local WORD_COUNT_MAX = 55000      -- upper bound for the custom-entry widget
--- Total number of ranked entries; used to show "N common words are not glossed"
--- in the custom spin widget. Falls back to the shipped DB's count if unavailable.
-local WORD_COUNT_TOTAL = 48372
+-- Total number of dictionary entries (v3.21: 49031), used only as a fallback
+-- for "N common words are not glossed" when the DB cannot be queried. The
+-- custom spin widget normally calls WordWiseDB:countAboveRank(n) for the exact
+-- count of entries with rank > n, which accounts for rank gaps and duplicates.
+local WORD_COUNT_TOTAL = 49031
 -- Gloss font: use KOReader's CJK body font ("cfont") so Chinese definitions
 -- render with proper glyphs; "infofont" (NotoSans) lacks full CJK coverage.
 local GLOSS_FONT_FACE = "cfont"
@@ -507,6 +512,14 @@ function WordWise:getMarkAI()
     local v = G_reader_settings:readSetting("wordwise_mark_ai")
     if type(v) == "boolean" then return v end
     return true
+end
+
+-- v3.76: show US IPA before the POS tag in inline glosses, separated by one
+-- half-width space, e.g. "ˈsɛkənd n.秒 a.第二的...". Default OFF so upgrades
+-- keep the exact current appearance. The IPA comes from the optional
+-- `phonetic` table and never modifies entry.gloss (corrections/AI stay clean).
+function WordWise:getShowPhonetic()
+    return G_reader_settings:readSetting("wordwise_show_phonetic") == true
 end
 
 -- Color of the word marker (wavy/dashed/underline), independent of the gloss.
@@ -1169,7 +1182,20 @@ function WordWise:onCorrectButtonTap(dict_popup)
         local r = dict_popup.results[dict_popup.dict_index]
         def = r and r.definition
     end
-    local initial = self:definitionForInput(def)
+    -- v3.6: pre-fill BOTH the currently-shown gloss and the dictionary's own
+    -- definition, as two labeled blocks, so the reader can compare them and
+    -- copy the exact sense they want from either one. Whichever is empty is
+    -- omitted; if both are empty the box simply starts blank (as before).
+    local current = self:currentGlossFor(word)
+    local dict_text = self:definitionForInput(def)
+    local parts = {}
+    if current ~= "" then
+        parts[#parts + 1] = self:tr("corr_input_current") .. "\n" .. current
+    end
+    if dict_text ~= "" then
+        parts[#parts + 1] = self:tr("corr_input_dict") .. "\n" .. dict_text
+    end
+    local initial = table.concat(parts, "\n\n")
     self:correctionInputDialog(word, lemma, initial)
 end
 
@@ -1429,6 +1455,11 @@ function WordWise:applyOndemandGloss(ctx_key, gloss)
         if h.ctx_key == ctx_key and gloss ~= "KEEP" and gloss ~= "SKIP" then
             local local_text = h.local_gloss or h.text
             local combined = combineAIGloss(gloss, local_text)
+            -- v3.76: keep the optional IPA prefix when an AI sense replaces
+            -- the local text on demand.
+            if self:getShowPhonetic() and h.phonetic and h.phonetic ~= "" then
+                combined = h.phonetic .. " " .. combined
+            end
             if h.text ~= combined then
                 h.local_gloss = local_text
                 h.text = combined
@@ -2238,6 +2269,174 @@ local function isContractionHead(doc, end_xp)
     return ok and result or false
 end
 
+-- v3.6: crengine splits hyphenated compounds inconsistently across builds:
+--   "flat-out" -> "flat"+"-out", OR "flat-"+"out", OR "flat"+"-"+"out", OR one token.
+-- The dictionary popup sees the whole word, so a reader-added note (or a dict
+-- entry) is keyed by the letters-only form "flatout". Re-join during the page
+-- walk whatever way crengine split it, so the key matches and the annotation
+-- shows above the compound. Absorb the next visible token whenever a hyphen is
+-- involved — trailing the current token, leading the next one, or sitting in
+-- the gap between them. A real space between tokens (list bullet "- item")
+-- never joins. Wrapped in pcall so an API difference can never crash the reader.
+-- Returns the merged word and the end_xp covering the whole compound.
+local function mergeHyphenatedWord(doc, end_xp, word)
+    local function isHyphenChar(c)
+        return c == "-" or c == "\194" or c == "\173"  -- '-' or UTF-8 soft hyphen (C2 AD)
+    end
+    local function hyphenTail(s) return isHyphenChar(s:sub(-1)) end
+    local function hyphenHead(s) return isHyphenChar(s:sub(1, 1)) end
+    local function onlyHyphens(s) return s:gsub("[\194\173%-]", "") == "" end
+    local ok, w_out, e_out = pcall(function()
+        local w = word
+        local e = end_xp
+        local guard = 0
+        while guard < 8 do
+            guard = guard + 1
+            local nx = doc:getNextVisibleWordStart(e)
+            if not nx or nx == e then break end
+            local ne = doc:getNextVisibleWordEnd(nx)
+            if not ne then break end
+            local nw = doc:getTextFromXPointers(nx, ne)
+            if not nw or nw == "" then break end
+            local gap = doc:getTextFromXPointers(e, nx) or ""
+            local gap_hyphen = gap ~= "" and onlyHyphens(gap)
+            if gap ~= "" and not gap_hyphen then break end  -- real whitespace: don't join
+            if not (hyphenTail(w) or hyphenHead(nw) or gap_hyphen) then break end
+            w = w .. gap .. nw
+            e = ne
+            -- A bare hyphen token (or a trailing hyphen): absorb the word part after it.
+            if nw:gsub("[\194\173%-]", "") == "" and hyphenTail(w) then
+                local n2 = doc:getNextVisibleWordStart(e)
+                if not n2 or n2 == e then break end
+                local e2 = doc:getNextVisibleWordEnd(n2)
+                if not e2 then break end
+                local w2 = doc:getTextFromXPointers(n2, e2)
+                if not w2 or w2 == "" then break end
+                local gap2 = doc:getTextFromXPointers(e, n2) or ""
+                if gap2 ~= "" and not onlyHyphens(gap2) then break end
+                w = w .. gap2 .. w2
+                e = e2
+            end
+        end
+        return w, e
+    end)
+    if ok then return w_out, e_out end
+    return word, end_xp
+end
+
+-- v3.6: apostrophe words (don't / can't / it's / John's ...) are split by
+-- crengine in the same inconsistent way as hyphenated compounds: "don"+"'t",
+-- "don'"+"t", "don"+"'"+"t", or one token. Unlike hyphens, an apostrophe word
+-- after stripping punctuation collides with a REAL dictionary entry in several
+-- cases (cant="伪善之言", wont="习惯", its="它的", id, ill...). So the caller must
+-- NEVER gloss such a word from the dictionary: it either shows a reader-added
+-- note keyed by the whole (letters-only) word, or skips the word entirely.
+-- This helper only re-joins the split pieces and reports whether an apostrophe
+-- is involved at all. Wrapped in pcall so an API difference can never crash.
+-- Returns merged word, merged end_xp, and has_apos flag.
+local APOSTROPHES = { "'", "`", "\226\128\153", "\226\128\152" }  -- ' ` ’ ‘
+local function isAposChar(c)
+    for _, q in ipairs(APOSTROPHES) do if c == q then return true end end
+    return false
+end
+local function aposHead(s)
+    for _, q in ipairs(APOSTROPHES) do if s:sub(1, #q) == q then return true end end
+    return false
+end
+local function aposTail(s)
+    for _, q in ipairs(APOSTROPHES) do if #s >= #q and s:sub(-#q) == q then return true end end
+    return false
+end
+local function containsApos(s)
+    for _, q in ipairs(APOSTROPHES) do if s:find(q, 1, true) then return true end end
+    return false
+end
+local function onlyApos(s)
+    local t = s
+    for _, q in ipairs(APOSTROPHES) do t = t:gsub(q, "") end
+    return t == ""
+end
+-- v3.6: keys that are real words AFTER stripping an apostrophe
+-- (I'll->ill, won't->wont, we're->were, can't->cant, it's->its, she'd->shed,
+--  we'll->well, we'd->wed, I'd->id, he'll->hell, she'll->shell). When such a
+-- word appears WITHOUT an apostrophe in the book, it is the genuine word and
+-- must NOT be mislabeled by a reader note meant for the contraction
+-- (e.g. ill="我将" for I'll). For these keys on the no-apostrophe path we call
+-- lookupDictOnly() so no note is applied. Note: some of these (e.g. "were")
+-- have no shipped-dictionary entry at all, so the genuine word simply shows
+-- no annotation rather than being mislabeled — still the correct outcome.
+local APOSTROPHE_COLLISION_KEYS = {
+    ill = true, wont = true, well = true, wed = true, its = true,
+    shed = true, cant = true, id = true, hell = true, shell = true,
+    were = true,
+}
+
+-- v3.6: tell a possessive "'s" (superior's, John's, the king's) apart from a
+-- contraction "'s" (it's=it is, he's=he is, that's=that is...). A possessive
+-- uses a normal noun as its head and should be glossed at the ROOT word
+-- (superior) via the normal lookup; a contraction is handled by the switch
+-- logic. Heads that form real "'s" contractions are pronouns / function words
+-- — they are already listed (letters-only) in EXCLUDE_CONTRACTIONS, so we
+-- reuse that set. Returns the letters-only root key for a possessive, else nil.
+local CONTRACTION_S_HEADS = {
+    it=true, he=true, she=true, that=true, who=true, there=true, here=true,
+    let=true, what=true, which=true, whos=true, whats=true, wheres=true,
+    hows=true, whys=true, one=true, somebody=true, someone=true, anybody=true,
+    anyone=true, everybody=true, everyone=true, nobody=true, noone=true,
+    everything=true, something=true, anything=true, nothing=true,
+}
+local function possessiveRootKey(word)
+    if not word then return nil end
+    -- strip a trailing 's (straight or curly apostrophe), case-insensitive
+    local head = word:match("^(.-)['’`]s$")
+    if not head or head == "" then return nil end
+    local key = head:gsub("[^%a]", ""):lower()
+    if key == "" then return nil end
+    if CONTRACTION_S_HEADS[key] then return nil end  -- it's/he's/etc: a contraction
+    return key, head
+end
+
+local function mergeApostropheWord(doc, end_xp, word)
+    local has_apos = containsApos(word)
+    local ok, w_out, e_out = pcall(function()
+        local w = word
+        local e = end_xp
+        local guard = 0
+        while guard < 8 do
+            guard = guard + 1
+            local nx = doc:getNextVisibleWordStart(e)
+            if not nx or nx == e then break end
+            local ne = doc:getNextVisibleWordEnd(nx)
+            if not ne then break end
+            local nw = doc:getTextFromXPointers(nx, ne)
+            if not nw or nw == "" then break end
+            local gap = doc:getTextFromXPointers(e, nx) or ""
+            local gap_apos = gap ~= "" and onlyApos(gap)
+            if gap ~= "" and not gap_apos then break end  -- real whitespace: don't join
+            if not (aposTail(w) or aposHead(nw) or gap_apos) then break end
+            w = w .. gap .. nw
+            e = ne
+            has_apos = true
+            -- A bare apostrophe token (or a trailing apostrophe): absorb the part after it.
+            if onlyApos(nw) and aposTail(w) then
+                local n2 = doc:getNextVisibleWordStart(e)
+                if not n2 or n2 == e then break end
+                local e2 = doc:getNextVisibleWordEnd(n2)
+                if not e2 then break end
+                local w2 = doc:getTextFromXPointers(n2, e2)
+                if not w2 or w2 == "" then break end
+                local gap2 = doc:getTextFromXPointers(e, n2) or ""
+                if gap2 ~= "" and not onlyApos(gap2) then break end
+                w = w .. gap2 .. w2
+                e = e2
+            end
+        end
+        return w, e
+    end)
+    if ok then return w_out, e_out, has_apos end
+    return word, end_xp, containsApos(word)
+end
+
 -- v2.7.22 -------------------------------------------------------------------
 -- Chapter-level AI pre-translation. The classic path translates the page you
 -- are standing on, one page at a time. Here we instead scan EVERY difficult
@@ -2306,8 +2505,91 @@ function WordWise:computePageHints()
         last_xp = end_xp
         local word = doc:getTextFromXPointers(xp, end_xp)
         if word then
+            -- v3.12: for a possessive "'s", restrict the painted box to the
+            -- root word (wand's -> wand), so letters (#key = root letters),
+            -- the glyph-overflow lift, the underline and gloss centering all
+            -- naturally use the root with no letter-count fudge anywhere.
+            -- poss_root_end_xp is the root's exact end xpointer when crengine's
+            -- first token is the bare root; poss_root_ratio is the fallback
+            -- root/whole width share when crengine hands us one whole token.
+            local is_possessive = false
+            local poss_root_end_xp, poss_root_ratio = nil, nil
+            -- v3.6: re-join hyphen-split compounds (e.g. flat-out -> flatout)
+            -- ONLY when the WHOLE compound actually carries an annotation — a
+            -- reader note or a dictionary entry keyed by the whole word. In that
+            -- case end_xp is extended to cover the compound so the box spans it.
+            -- When the whole has NO annotation, do NOT merge: keep crengine's
+            -- own split tokens so each part (flat, out, ...) is looked up and
+            -- glossed independently by the normal density/exclusion rules —
+            -- i.e. a compound with no whole note behaves exactly as if its
+            -- parts appeared as separate words. This also covers chains with
+            -- several hyphens (state-of-the-art -> each part considered).
+            local merged_word, merged_end = mergeHyphenatedWord(doc, end_xp, word)
+            local whole_key = merged_word:gsub("[^%a]", "")
+            local whole_entry = db:lookup(whole_key)
+            if whole_entry then
+                word, end_xp = merged_word, merged_end
+            end
+
+            -- v3.6: apostrophe words (don't/can't/it's/...) NEVER consult the
+            -- dictionary, in either switch state. Stripping the apostrophe makes
+            -- the key collide with an unrelated real entry (cant="伪善之言",
+            -- wont="习惯", its="它的", ill...), so a dict lookup would always
+            -- mislabel the contraction with that wrong word.
+            --   * switch ON (default): suppress the contraction completely —
+            --     neither note nor dictionary may gloss it.
+            --   * switch OFF: consult ONLY reader-added notes (lookupNoteOnly);
+            --     a whole-word note shows that gloss, no note -> skip entirely.
+            -- In both cases advance end_xp past the whole contraction so no
+            -- fragment ('t/'s/...) is visited on its own.
+            local apos_note_entry = nil
+            local apos_skip = false
+            local apos_word, apos_end, has_apos = mergeApostropheWord(doc, end_xp, word)
+            if has_apos then
+                -- v3.6: a possessive "'s" (superior's / John's / the king's) is
+                -- NOT a contraction. Fall back to the root noun and gloss it
+                -- through the normal lookup (dictionary + reader notes), so
+                -- superior's shows "上级的" just like superior. Genuine 's
+                -- contractions (it's/he's/that's...) keep the switch logic below.
+                local poss_key, poss_head = possessiveRootKey(apos_word)
+                if poss_key then
+                    is_possessive = true
+                    -- v3.12: before word/end_xp are rewritten to the whole
+                    -- possessive, capture crengine's first token end. If that
+                    -- token is the bare root (no apostrophe, e.g. "wand" out of
+                    -- "wand's"), end_xp marks the root's exact right edge.
+                    if word and not containsApos(word)
+                        and word:gsub("[^%a]", ""):lower() == poss_key then
+                        poss_root_end_xp = end_xp
+                    end
+                    word = poss_head
+                    end_xp = apos_end
+                    has_apos = false
+                    -- Fallback width share when crengine hands us one whole
+                    -- token: root letters / whole-word letters (+0.5/apostrophe).
+                    local box_apos = #(apos_word:gsub("[^'’`]", ""))
+                    local whole_equiv = #(apos_word:gsub("[^%a]", "")) + box_apos * 0.5
+                    poss_root_ratio = (#poss_key) / whole_equiv
+                elseif self:getExcludeContractions() then
+                    -- switch ON: no gloss at all — skip note AND dictionary.
+                    end_xp = apos_end
+                    apos_skip = true
+                else
+                    -- switch OFF: notes ONLY, never the dictionary.
+                    local apos_key = apos_word:gsub("[^%a]", ""):lower()
+                    local note = db:lookupNoteOnly(apos_key)
+                    if note then
+                        word, end_xp = apos_word, apos_end
+                        apos_note_entry = note
+                    else
+                        end_xp = apos_end
+                        apos_skip = true
+                    end
+                end
+            end
+
             local key = word:gsub("[^%a]", "")
-            if #key >= 3 then
+            if #key >= 3 and not apos_skip then
                 -- v1.11.6: crengine may split don't/can't at the apostrophe;
                 -- peek the next token so the head word ("don") is not glossed
                 -- as an unrelated real entry ("Spanish nobleman"). Controlled
@@ -2318,7 +2600,30 @@ function WordWise:computePageHints()
                 -- whether the reader forced it to show. A forced word bypasses
                 -- the hard-exclusion rules, the word-count (rank) tier and the
                 -- known-word suppression — it is glossed no matter what.
-                local entry = db:lookup(key)
+                -- v3.6: an apostrophe word with the switch OFF may reach here
+                -- only with a reader note (apos_note_entry, looked up via
+                -- lookupNoteOnly) — it NEVER consults the dictionary. Switch ON
+                -- and note-less contractions are skipped above (apos_skip). For
+                -- a REAL word (no apostrophe) whose key collides with an
+                -- apostrophe note (ill/wont/its...), read the dictionary ONLY so
+                -- a note meant for I'll can't mislabel the genuine word ill.
+                -- v3.6: a no-apostrophe word whose key is in the collision set
+                -- (ill/were/its/wont/shed/well/wed/cant/id/hell/shell) is a
+                -- genuine real word, already resolved to its dictionary gloss
+                -- via lookupDictOnly above. It must be EXEMPT from hard-exclusion
+                -- — in particular the contraction rule, which lists these same
+                -- keys to catch I'll/it's with the apostrophe stripped. Without
+                -- this exemption the "exclude contractions" switch would hide the
+                -- very real words the collision table exists to protect.
+                local collision_real = not has_apos and APOSTROPHE_COLLISION_KEYS[key:lower()] ~= nil
+                local entry
+                if apos_note_entry then
+                    entry = apos_note_entry
+                elseif collision_real then
+                    entry = db:lookupDictOnly(key)
+                else
+                    entry = db:lookup(key)
+                end
                 local lemma = entry and entry.key or key
                 local forced = self:isWordForced(lemma)
                 -- v3.2.15: a reader-added note on an out-of-dictionary word is
@@ -2328,15 +2633,23 @@ function WordWise:computePageHints()
                 local user_added = entry and entry.user_added == true
                 -- v1.11: hard-exclude simple/function words before any AI
                 -- request. Matching uses the lowercase key. Forced words and
-                -- reader-added notes skip this gate.
-                if (contraction_head or self:isHardExcluded(word, key:lower())) and not forced and not user_added then
+                -- reader-added notes skip this gate. v3.6: genuine real words
+                -- from the collision set also skip this gate (the contraction
+                -- rule would otherwise hide ill/were/its... when the switch is
+                -- on); they show their dictionary gloss via lookupDictOnly.
+                if (not collision_real and (contraction_head or self:isHardExcluded(word, key:lower()))) and not forced and not user_added then
                     -- skip: no gloss at any word-count tier
                 else
                 -- rank 1 = rarest .. N = most common; gloss the N rarest words
                 -- (rank <= word_count). Custom DBs without rank report 0 and are
                 -- shown only when the reader asks for every word. Never gloss a
                 -- word the user has marked as already known — unless forced.
-                local rank_ok = entry and (forced or user_added or entry.rank > 0 and entry.rank <= word_count
+                -- v3.9: a reader note on an apostrophe contraction (contraction_note)
+                -- now carries the expanded root's rank and must obey the density
+                -- tier — it is no longer exempt just because user_added is set.
+                -- Other reader notes (ordinary added words) keep the exemption.
+                local density_exempt = user_added and not entry.contraction_note
+                local rank_ok = entry and (forced or density_exempt or entry.rank > 0 and entry.rank <= word_count
                     or entry.rank == 0 and word_count >= WORD_COUNT_MAX)
                 if entry and rank_ok and (forced or user_added or not self:isWordKnown(entry.key)) then
                     local boxes = doc:getScreenBoxesFromPositions(xp, end_xp, true)
@@ -2344,8 +2657,43 @@ function WordWise:computePageHints()
                     -- lines otherwise yields a tall multi-line bounding box and
                     -- the gloss lands a line too high / off-column.
                     local sbox = boxes and boxes[1]
+                    -- v3.12: for a possessive "'s", narrow the box itself to the
+                    -- root word (wand's -> wand). Then letters (#key = root
+                    -- letters), glyph-overflow lift, underline and gloss centering
+                    -- all naturally use the root — no letter-count fudge and no
+                    -- separate underline endpoint anywhere. Prefer crengine's
+                    -- exact root box; fall back to scaling the whole-word box.
+                    if is_possessive and sbox and sbox.w > 0 and sbox.h > 0 then
+                        local rbox = nil
+                        if poss_root_end_xp then
+                            local rboxes = doc:getScreenBoxesFromPositions(xp, poss_root_end_xp, true)
+                            rbox = rboxes and rboxes[1]
+                        end
+                        if rbox and rbox.w > 0 and rbox.h > 0 then
+                            sbox = rbox
+                        else
+                            sbox = {
+                                x = sbox.x, y = sbox.y, h = sbox.h,
+                                w = sbox.w * poss_root_ratio,
+                            }
+                        end
+                    end
                     if sbox and sbox.w > 0 and sbox.h > 0 then
+                        -- v3.51: a hyphenated compound broken across two lines
+                        -- (e.g. "all-" at line end, "consuming" at next line start)
+                        -- yields one screen box per line segment. The gloss stays
+                        -- on the FIRST segment (sbox) so it never duplicates or
+                        -- drifts, but the word marker must span EVERY segment so
+                        -- the part after the hyphen also gets underlined.
+                        local marker_boxes = { sbox }
+                        for bi = 2, #(boxes or {}) do
+                            local b = boxes[bi]
+                            if b and b.w > 0 and b.h > 0 then
+                                marker_boxes[#marker_boxes + 1] = b
+                            end
+                        end
                         local gloss = entry.gloss
+                        local phonetic = entry.phonetic
                         local ctx_key, snippet
                         local ai_cached = false
                         local ai_skip = false  -- v1.7: AI judged this word too simple -> hide entirely
@@ -2416,8 +2764,12 @@ function WordWise:computePageHints()
                         -- v2.5.0: a forced word overrides that SKIP too.
                         if not ai_skip or forced then
                             local hint_index = #self.hints + 1
+                            local shown = gloss
+                            if self:getShowPhonetic() and phonetic and phonetic ~= "" then
+                                shown = phonetic .. " " .. gloss
+                            end
                             self.hints[hint_index] = {
-                                text = gloss, box = sbox,
+                                text = shown, box = sbox,
                                 difficulty = entry.difficulty,
                                 rank = entry.rank,
                                 letters = #key,  -- for glyph-overflow estimate
@@ -2439,6 +2791,11 @@ function WordWise:computePageHints()
                                 -- v2.7.12: the shown gloss came from AI (cached
                                 -- or fresh) -> gets a ◆ marker inside the brackets.
                                 ai_gloss = ai_gloss,
+                                -- v3.76: optional US IPA for the phonetic toggle.
+                                phonetic = phonetic,
+                                -- v3.51: all line-segment boxes of this word,
+                                -- so the marker spans hyphen-broken compounds.
+                                marker_boxes = marker_boxes,
                             }
                         end
                     end
@@ -2546,7 +2903,8 @@ end
 --   * each annotation is a TextWidget; paintTo(bb, left+x, iy+y) takes the TEXT
 --     TOP, so there is no ascent/baseline conversion that can drift;
 --   * iy = box.y - rise, rise = annotation height (+ overflow for big headings);
---   * in-line overlap is resolved by resolveOverlap (push right, keep order).
+--   * in-line overlap is resolved by resolveOverlap (v3.24: balanced two-way
+--     push, keep order, then clamp to screen edges).
 -- We deliberately removed the old wordwise-only machinery (renderUtf8Text with
 -- a hand-derived baseline, getGlossMetrics, glyph-top re-derivation, layoutBand)
 -- because its font-metric conversion floated glosses away from the word and no
@@ -2563,11 +2921,41 @@ local PY_GAP = 2  -- same as pinyin plugin: minimum gap between two annotations
 -- Solving them together matters: clamping only at paint time (v2.7.1) pushed a
 -- right-edge gloss onto its left neighbour and broke de-overlap (v2.7.2 fix).
 -- screen_left/right are in the SAME x-free coordinate as e.left (paint adds x).
+-- v3.24: the starting layout is now the least-squares balanced solution
+-- (isotonic regression / PAVA) instead of plain centering. When two glosses
+-- collide, BOTH shift toward their own words (the left one left, the right one
+-- right) so the right gloss no longer runs far away from its word; the screen
+-- clamping passes below still guarantee (a) and (b) identically to before.
 local function resolveOverlap(entries, gap, screen_left, screen_right)
     table.sort(entries, function(a, b) return a.cx < b.cx end)
     local n = #entries
     if n == 0 then return entries end
-    for _, e in ipairs(entries) do e.left = e.cx - e.w / 2 end
+    -- Minimum cumulative offset s[i] = sum_{j<i}(w[j]+gap); then
+    -- left[i+1] >= left[i]+w[i]+gap  <=>  y[i] = left[i]-s[i] non-decreasing.
+    -- Minimising sum (left[i]-center[i])^2 becomes isotonic regression on
+    -- y[i] with target center[i]-s[i], solved exactly by pool-adjacent-violators.
+    local s, acc = {}, 0
+    for i = 1, n do
+        s[i] = acc
+        acc = acc + entries[i].w + gap
+    end
+    local blocks = {}
+    for i = 1, n do
+        local target = (entries[i].cx - entries[i].w / 2) - s[i]
+        blocks[#blocks + 1] = { first = i, last = i, sum = target, count = 1 }
+        while #blocks > 1 do
+            local b2, b1 = blocks[#blocks], blocks[#blocks - 1]
+            if b1.sum / b1.count <= b2.sum / b2.count then break end
+            b1.sum = b1.sum + b2.sum
+            b1.count = b1.count + b2.count
+            b1.last = b2.last
+            blocks[#blocks] = nil
+        end
+    end
+    for _, b in ipairs(blocks) do
+        local mean = b.sum / b.count
+        for i = b.first, b.last do entries[i].left = mean + s[i] end
+    end
     if screen_left == nil or screen_right == nil then
         -- Fallback: original push-right-only behaviour (no screen knowledge).
         local prev_right
@@ -2623,7 +3011,11 @@ end
 -- drop whole trailing segments until it fits; if one segment is still too wide,
 -- trim it by UTF-8 characters and append an ellipsis. Returns a new text only;
 -- h.text (the stored annotation) is never modified -- paint layer only.
-local function fitGlossText(text, target_w, face, gloss_color)
+-- v3.78: `ipa` (optional) is the US IPA prefix currently prepended to `text`.
+-- Gloss comes first: if the full "IPA + POS + sense" cannot fit at target_w,
+-- drop the IPA prefix entirely and spend the whole width on Chinese senses.
+-- This guarantees narrowing never leaves "IPA + half a POS tag" with no sense.
+local function fitGlossText(text, target_w, face, gloss_color, ipa)
     local function measure(t)
         if not t or t == "" then return 0 end
         local tw = TextWidget:new{ text = t, face = face, bold = false, fgcolor = gloss_color }
@@ -2632,6 +3024,12 @@ local function fitGlossText(text, target_w, face, gloss_color)
         return width
     end
     if measure(text) <= target_w then return text end
+    if ipa and ipa ~= "" then
+        local prefix = ipa .. " "
+        if text:sub(1, #prefix) == prefix then
+            return fitGlossText(text:sub(#prefix + 1), target_w, face, gloss_color)
+        end
+    end
     -- Keep the separator attached to the segment that follows it.
     local segs = {}
     local first = true
@@ -2768,15 +3166,37 @@ function WordWise:paintHints(bb, x, y)
             -- it (dot centered, arrow opening downward with tip pointing up).
             local row = rows[iy]
             if not row then row = {}; rows[iy] = row end
+            -- v3.51: one marker geometry per line segment. For a normal word
+            -- this is just {box}; for a hyphenated compound broken across two
+            -- lines it covers both "all-" and "consuming" so the whole compound
+            -- is underlined. The gloss itself stays on the first segment only.
+            local markers = {}
+            for _, mb in ipairs(h.marker_boxes or { box }) do
+                if mb and mb.w > 0 and mb.h > 0 then
+                    markers[#markers + 1] = {
+                        x0 = mb.x, x1 = mb.x + mb.w,
+                        y = mb.y + mb.h * DOT_RATIO + marker_offset,
+                    }
+                end
+            end
+            if #markers == 0 then
+                markers[1] = {
+                    x0 = box.x, x1 = box.x + box.w,
+                    y = box.y + box.h * DOT_RATIO + marker_offset,
+                }
+            end
             row[#row + 1] = {
                 tw = tw, w = w,
                 cx = box.x + box.w / 2, iy = iy,
                 h = h, rank = h.rank or 0, difficulty = h.difficulty or 5,
                 forced = h.forced == true,  -- v2.5.0: protected at per-line cap
+                markers = markers,
                 marker_y = box.y + box.h * DOT_RATIO + marker_offset,
                 word_x0 = box.x, word_x1 = box.x + box.w,
                 -- v3.2.22: parts needed to rebuild a shrunk TextWidget in Stage 2
+                -- v3.79: cur_text tracks the currently displayed text for IPA restore
                 lead = lead, mark = mark, tail = tail, face = face, fgcolor = gloss_color,
+                cur_text = inner_text,
             }
         end
         end  -- if not h.hidden
@@ -2866,51 +3286,238 @@ function WordWise:paintHints(bb, x, y)
                 end
                 local overflow = tryLayout()
                 if overflow > 0.5 then
-                    -- Only now shrink. k is measured so the line's real laid-out
-                    -- width fits; keep each gloss to at least ~2 glyphs so a short
-                    -- sense never collapses to a bare "…".
+                    -- v3.25: spend the cut ONLY as much as this line actually
+                    -- overflows, and take whole trailing senses from the EASIEST
+                    -- words first (largest rank), easiest -> hardest in rounds.
+                    -- Previously every gloss was scaled by the same ratio k and
+                    -- fitGlossText dropped a whole sense as soon as target_w fell
+                    -- just below e.w, so a 3% overflow cost each word 30-40% of
+                    -- its gloss (e.g. "tattoo" lost "v.连续有节奏地敲"). Now the
+                    -- hard words keep their full gloss and only the easy ones
+                    -- give up senses, stopping the moment the line fits.
+                    local function measureW(t)
+                        if not t or t == "" then return 0 end
+                        local mw = TextWidget:new{ text = t, face = face, bold = false, fgcolor = gloss_color }
+                        local width = mw:getWidth(); mw:free(); return width
+                    end
                     local sum_w = 0
                     for _, e in ipairs(chosen) do sum_w = sum_w + e.w end
                     local gaps = (n - 1) * PY_GAP
                     local avail = screen_right - screen_left
-                    local k = 1
-                    if sum_w > 0 then k = (avail - gaps) / sum_w end
-                    if k < 0.15 then k = 0.15 end
-                    local min_sense = math.floor(font_size * 2.5)
-                    for _, e in ipairs(chosen) do
-                        local target_w = math.floor(e.w * k)
-                        if target_w < e.w then
+                    local need = sum_w + gaps - avail
+                    if need > 0.5 then
+                        -- v3.29: candidate levels per gloss. Split into
+                        -- ';'/space-separated senses and group them by POS tag,
+                        -- keeping at least ONE sense in every POS group.
+                        -- v3.53: WITHIN a word, delete ONE trailing sense per
+                        -- POS group per round, round-robin across POS groups
+                        -- starting at the LAST group and walking backwards to
+                        -- the first, then wrapping back to the last group
+                        -- (e.g. "a.甲1;甲2 n.名1;名2;名3 v.动1;动2;动3;动4" ->
+                        -- 动4, 名3, 甲2, 动3, 名2, 动2), never deleting all of
+                        -- any POS group. Word-to-word ordering (rank desc,
+                        -- cx asc, one step per word per round) is unchanged.
+                        local POS_TAGS = {}
+                        for p in ("n a v adv prep pron num vt int pl interj conj abbr vi vbl aux adj art ad na pref comb sth phr"):gmatch("%S+") do
+                            POS_TAGS[p] = true
+                        end
+                        local function posOf(seg)
+                            local body = seg:match("^[; ]*(.*)$") or seg
+                            local w = body:match("^([a-z]+)%.")
+                            return w and POS_TAGS[w] and w or nil
+                        end
+                        local states = {}
+                        for _, e in ipairs(chosen) do
                             local head = (e.lead or "") .. (e.mark or "")
                             local tail = (e.tail or "")
-                            local htw = TextWidget:new{ text = head, face = e.face, bold = false, fgcolor = e.fgcolor }
-                            local head_w = htw:getWidth(); htw:free()
-                            local tail_w = 0
-                            if tail ~= "" then
-                                local ttw = TextWidget:new{ text = tail, face = e.face, bold = false, fgcolor = e.fgcolor }
-                                tail_w = ttw:getWidth(); ttw:free()
+                            local segs = {}
+                            local first = true
+                            for sep, body in e.h.text:gmatch("([; ]*)([^; ]+)") do
+                                segs[#segs + 1] = first and body or (sep .. body)
+                                first = false
                             end
-                            local sense_target = target_w - head_w - tail_w
-                            if sense_target < min_sense then sense_target = min_sense end
-                            -- v3.2.27: a trimmed gloss must keep at least ONE COMPLETE
-                            -- sense (POS tag + its first meaning). A bare "n." + "…"
-                            -- carries no information -- keep the first sense whole.
-                            local first_sense = e.h.text:match("^([^; ]+)") or e.h.text
-                            local fst_tw = TextWidget:new{ text = first_sense, face = e.face, bold = false, fgcolor = e.fgcolor }
-                            local first_sense_w = fst_tw:getWidth(); fst_tw:free()
-                            if sense_target < first_sense_w then sense_target = first_sense_w end
-                            local new_sense = fitGlossText(e.h.text, sense_target, e.face, e.fgcolor)
-                            -- last-resort: if only a POS tag / ellipsis survives,
-                            -- fall back to the first complete sense.
-                            local body_check = new_sense:gsub("^%a+%.", ""):gsub("…", ""):gsub("%s", "")
-                            if body_check == "" then new_sense = first_sense end
-                            local new_text = head .. new_sense .. tail
-                            e.tw:free()
-                            e.tw = TextWidget:new{ text = new_text, face = e.face, bold = false, fgcolor = e.fgcolor }
-                            e.w = e.tw:getWidth()
+                            if #segs == 0 then segs[1] = e.h.text end
+                            -- group segment indices by POS (a POS-tagged sense
+                            -- starts a new group; untagged senses join current).
+                            local groups = {}
+                            for i, seg in ipairs(segs) do
+                                local p = posOf(seg)
+                                if p or #groups == 0 then
+                                    groups[#groups + 1] = { pos = p, segs = { i } }
+                                else
+                                    local g = groups[#groups]
+                                    g.segs[#g.segs + 1] = i
+                                end
+                            end
+                            -- v3.53 deletion order: round-robin across POS
+                            -- groups, from the LAST group backwards to the first
+                            -- and wrapping back to the last, deleting ONE
+                            -- trailing sense per group per round. Every group
+                            -- keeps at least one sense (never delete g.segs[1]).
+                            local del = {}
+                            local remain = {}
+                            for gi, g in ipairs(groups) do remain[gi] = #g.segs end
+                            local ng = #groups
+                            local gi = ng
+                            local guard = 0
+                            while guard < 1000 do
+                                guard = guard + 1
+                                if remain[gi] > 1 then
+                                    del[#del + 1] = groups[gi].segs[remain[gi]]
+                                    remain[gi] = remain[gi] - 1
+                                end
+                                gi = gi - 1
+                                if gi < 1 then gi = ng end
+                                local done = true
+                                for k = 1, ng do
+                                    if remain[k] > 1 then done = false; break end
+                                end
+                                if done then break end
+                            end
+                            local removed = {}
+                            local function render()
+                                local parts = {}
+                                for i, seg in ipairs(segs) do
+                                    if not removed[i] then parts[#parts + 1] = seg end
+                                end
+                                local txt = head .. table.concat(parts) .. tail
+                                return { text = txt, w = measureW(txt) }
+                            end
+                            local cands = { render() }
+                            for _, idx in ipairs(del) do
+                                removed[idx] = true
+                                cands[#cands + 1] = render()
+                            end
+                            states[#states + 1] = { e = e, cands = cands, idx = 1 }
+                        end
+                        -- v3.26: tie-break equal ranks by cx so the choice of
+                        -- which easy word yields a sense is deterministic (Lua's
+                        -- table.sort is unstable; equal ranks are common because
+                        -- inflected forms inherit their base rank).
+                        table.sort(states, function(a, b)
+                            if a.e.rank ~= b.e.rank then return a.e.rank > b.e.rank end
+                            return a.e.cx < b.e.cx
+                        end)
+                        local saved = 0
+                        for round = 1, 20 do
+                            local progress = false
+                            for _, st in ipairs(states) do
+                                if saved >= need then break end
+                                if st.idx < #st.cands then
+                                    saved = saved + (st.cands[st.idx].w - st.cands[st.idx + 1].w)
+                                    st.idx = st.idx + 1
+                                    progress = true
+                                end
+                            end
+                            if not progress or saved >= need then break end
+                        end
+                        for _, st in ipairs(states) do
+                            local c = st.cands[st.idx]
+                            st.e.tw:free()
+                            st.e.tw = TextWidget:new{ text = c.text, face = st.e.face, bold = false, fgcolor = st.e.fgcolor }
+                            st.e.w = c.w
+                            st.e.cur_text = c.text
+                        end
+                        -- Last resort: even the first senses cannot fit on screen;
+                        -- fall back to proportional character-level trimming.
+                        if tryLayout() > 0.5 then
+                            local sum2 = 0
+                            for _, e in ipairs(chosen) do sum2 = sum2 + e.w end
+                            local k2 = sum2 > 0 and (avail - gaps) / sum2 or 1
+                            if k2 < 0.15 then k2 = 0.15 end
+                            local min_sense = math.floor(font_size * 2.5)
+                            for _, e in ipairs(chosen) do
+                                local target_w = math.floor(e.w * k2)
+                                if target_w < e.w then
+                                    local head = (e.lead or "") .. (e.mark or "")
+                                    local tail = (e.tail or "")
+                                    local sense_target = target_w - measureW(head) - measureW(tail)
+                                    -- v3.78: exclude the optional IPA prefix so the
+                                    -- minimum-width guarantee protects the Chinese sense,
+                                    -- not the pronunciation. fitGlossText drops the IPA
+                                    -- prefix first whenever it cannot fit with a sense.
+                                    local ipa = e.h.phonetic
+                                    local plain = e.h.text
+                                    if ipa and ipa ~= "" then
+                                        local prefix = ipa .. " "
+                                        if plain:sub(1, #prefix) == prefix then
+                                            plain = plain:sub(#prefix + 1)
+                                        end
+                                    end
+                                    local first_sense = plain:match("^([^; ]+)") or plain
+                                    local first_sense_w = measureW(first_sense)
+                                    if sense_target < min_sense then sense_target = min_sense end
+                                    if sense_target < first_sense_w then sense_target = first_sense_w end
+                                    local new_sense = fitGlossText(e.h.text, sense_target, e.face, e.fgcolor, ipa)
+                                    local body_check = new_sense:gsub("^%a+%.", ""):gsub("…", ""):gsub("%s", "")
+                                    if body_check == "" then new_sense = first_sense end
+                                    local new_text = head .. new_sense .. tail
+                                    e.tw:free()
+                                    e.tw = TextWidget:new{ text = new_text, face = e.face, bold = false, fgcolor = e.fgcolor }
+                                    e.w = e.tw:getWidth()
+                                    e.cur_text = new_text
+                                end
+                            end
+                        end
+                    end
+                end
+            -- v3.79: restore IPA prefixes that sense trimming / fitGlossText had
+            -- to drop, hardest words first. Each candidate is accepted only if
+            -- the whole line still passes the real resolveOverlap dry-run, so a
+            -- line with spare room gets its phonetics back without ever clipping
+            -- Chinese senses or pushing any gloss past a screen edge.
+            if sw > 0 and #chosen > 0 then
+                local restore = {}
+                for _, e in ipairs(chosen) do
+                    local ipa = e.h.phonetic
+                    if ipa and ipa ~= "" then
+                        local prefix = ipa .. " "
+                        if e.h.text:sub(1, #prefix) == prefix then
+                            local head = (e.lead or "") .. (e.mark or "")
+                            local tail = e.tail or ""
+                            local body = e.cur_text or ""
+                            if head ~= "" and body:sub(1, #head) == head then
+                                body = body:sub(#head + 1)
+                            end
+                            if tail ~= "" and #tail <= #body and body:sub(-#tail) == tail then
+                                body = body:sub(1, #body - #tail)
+                            end
+                            -- A body trimmed down to an ellipsis is too tight to
+                            -- carry an IPA without starving the Chinese sense.
+                            if body ~= "" and body:sub(1, #prefix) ~= prefix
+                                and not body:find("…", 1, true) then
+                                restore[#restore + 1] = {
+                                    e = e, head = head, prefix = prefix, body = body, tail = tail,
+                                }
+                            end
+                        end
+                    end
+                end
+                if #restore > 0 then
+                    table.sort(restore, function(a, b)
+                        if a.e.rank ~= b.e.rank then return a.e.rank < b.e.rank end
+                        return a.e.cx < b.e.cx
+                    end)
+                    for _, r in ipairs(restore) do
+                        local e = r.e
+                        local old_text, old_w = e.cur_text, e.w
+                        local new_text = r.head .. r.prefix .. r.body .. r.tail
+                        local tw = TextWidget:new{
+                            text = new_text, face = e.face, bold = false, fgcolor = e.fgcolor,
+                        }
+                        e.tw, e.w, e.cur_text = tw, tw:getWidth(), new_text
+                        if tryLayout() > 0.5 then
+                            tw:free()
+                            e.tw = TextWidget:new{
+                                text = old_text, face = e.face, bold = false, fgcolor = e.fgcolor,
+                            }
+                            e.w = old_w
+                            e.cur_text = old_text
                         end
                     end
                 end
             end
+            end  -- if n > 0 (tryLayout / restore scoped here)
             -- v2.7.2: solve de-overlap AND screen clamping together inside
             -- resolveOverlap. Screen edges in this x-free coordinate: the paint
             -- step adds x, so visible range is [-x, sw-x].
@@ -2932,17 +3539,22 @@ function WordWise:paintHints(bb, x, y)
             -- dashed line, or a thin solid underline -- all spanning the word's
             -- own box (v2.7.20 replaced the old dot/arrow point markers).
             if show_underline then
-                if marker_style == "wavy" then
-                    drawWordWavy(bb, e.word_x0 + x, e.word_x1 + x,
-                        e.marker_y + y, marker_color,
-                        wavy_thickness, wavy_amplitude, wavy_length)
-                elseif marker_style == "underline" then
-                    drawWordUnderline(bb, e.word_x0 + x, e.word_x1 + x,
-                        e.marker_y + y, marker_color, underline_thickness)
-                else  -- dashed
-                    drawWordDashed(bb, e.word_x0 + x, e.word_x1 + x,
-                        e.marker_y + y, marker_color,
-                        dashed_thickness, dashed_length, dashed_gap)
+                -- v3.51: draw the marker on every line segment of the word so
+                -- hyphen-broken compounds (all- / consuming) are underlined in
+                -- full, not just the first fragment.
+                for _, m in ipairs(e.markers) do
+                    if marker_style == "wavy" then
+                        drawWordWavy(bb, m.x0 + x, m.x1 + x,
+                            m.y + y, marker_color,
+                            wavy_thickness, wavy_amplitude, wavy_length)
+                    elseif marker_style == "underline" then
+                        drawWordUnderline(bb, m.x0 + x, m.x1 + x,
+                            m.y + y, marker_color, underline_thickness)
+                    else  -- dashed
+                        drawWordDashed(bb, m.x0 + x, m.x1 + x,
+                            m.y + y, marker_color,
+                            dashed_thickness, dashed_length, dashed_gap)
+                    end
                 end
             end
             e.tw:free()
@@ -3126,13 +3738,19 @@ function WordWise:tierLabel(i)
 end
 
 -- v3.2.12: plain-language hint for a custom count N. A high N glosses more
--- words; equivalently, the (TOTAL - N) most common words are left un-glossed.
+-- words; equivalently, the most common words with rank > N are left un-glossed.
 -- Showing THAT small number is far more intuitive on a novel than the large N.
--- e.g. N=45000 -> "不标注最常见的 3372 个词". Clamped at 0 so an N above the
--- dictionary total can never show a negative count.
+-- v3.18: query the DB for the exact count of entries with rank > N (the real
+-- complement of "rank <= N"), instead of TOTAL - N which drifts once rank has
+-- gaps (926 deleted abbreviations) or duplicates (1474 inflections inheriting
+-- their base's rank). e.g. N=45000 -> "不标注最常见的 3535 个词". Falls back to
+-- TOTAL - n for custom DBs without a rank column.
 function WordWise:customSkippedHint(n)
-    local total = WORD_COUNT_TOTAL
-    local skipped = math.max(0, total - (n or 0))
+    local db = self:getDB()
+    local skipped = db and db:countAboveRank(n or 0)
+    if not skipped then
+        skipped = math.max(0, WORD_COUNT_TOTAL - (n or 0))
+    end
     return T(self:tr("word_count_skipped"), skipped)
 end
 
@@ -3281,6 +3899,17 @@ function WordWise:getSubMenu()
             enabled_func = doc_db,
             help_text = self:tr("gray_help"),
             callback = function() self:setGray(not self:getGray()) end,
+        },
+        -- v3.76: inline US IPA toggle (default OFF).
+        {
+            text = self:tr("show_phonetic"),
+            checked_func = function() return self:getShowPhonetic() end,
+            enabled_func = doc_db,
+            help_text = self:tr("show_phonetic_help"),
+            callback = function()
+                G_reader_settings:saveSetting("wordwise_show_phonetic", not self:getShowPhonetic())
+                self:refresh()
+            end,
         },
         {
             text = self:tr("mark_corrected"),
@@ -3472,7 +4101,7 @@ function WordWise:getSubMenu()
                     callback = function(touchmenu_instance)
                         -- v3.2.12: the info line explains in plain language what
                         -- the number means, and updates live as the value is spun:
-                        -- "标注最稀有的 45000 个词；不标注最常见的 3372 个词。"
+                        -- "标注最稀有的 45000 个词；不标注最常见的 3535 个词。"
                         -- SpinWidget.info_text is a static string, and its update()
                         -- rebuilds the title bar from self.info_text on every
                         -- value change, so wrap update() to recompute it first.
